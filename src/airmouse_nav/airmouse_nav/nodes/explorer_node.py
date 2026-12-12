@@ -21,7 +21,8 @@ Per state (tick at 10 Hz):
   ABORT        hold position for 2 s, then a vertical landing path where the drone is.
 Aborts: /mission/abort, no pose for localization_lost_timeout, or the pose outside
 arena_bounds (geofence breach).
-Phase 6 (check_odometry true, i.e. use_ground_truth false): if no valid /rtabmap/odom arrives
+Phase 6 (check_odometry true, i.e. use_ground_truth false): if no valid sensor odometry
+(/rtabmap/odom from the LiDAR or /rtabmap/vis_odom from the camera, either one) arrives
 for odometry_timeout, or the EKF's position standard deviation (/odom) exceeds max_position_std,
 the drone hovers (empty path -> the controller holds position); if that lasts
 localization_lost_timeout the mission ABORTs (hover, then land in place).
@@ -84,7 +85,7 @@ class ExplorerNode(Node):
         self.use_lidar = d('use_lidar', True)
         # Phase 6 localization health (only checked when the stack runs on its own odometry).
         self.check_odometry = d('check_odometry', False)
-        self.odometry_timeout = d('odometry_timeout', 0.5)
+        self.odometry_timeout = d('odometry_timeout', 1.0)
         self.max_position_std = d('max_position_std', 0.5)
         self.last_odometry: float | None = None     # last VALID /rtabmap/odom (ROS time)
         self.position_std: float | None = None      # from the EKF's /odom covariance
@@ -137,7 +138,10 @@ class ExplorerNode(Node):
         self.create_subscription(OccupancyGrid, '/map', self.on_map, qos_map)
         self.create_subscription(String, '/nav/controller_state', self.on_controller, 10)
         if self.check_odometry:
-            self.create_subscription(Odometry, '/rtabmap/odom', self.on_sensor_odometry, 10)
+            # Sensor odometry: LiDAR scan matching and/or camera visual odometry. Position
+            # counts as alive while EITHER source delivers valid updates.
+            for topic in ('/rtabmap/odom', '/rtabmap/vis_odom'):
+                self.create_subscription(Odometry, topic, self.on_sensor_odometry, 10)
             self.create_subscription(Odometry, '/odom', self.on_ekf_odometry, 10)
         try:
             from sensor_msgs.msg import BatteryState

@@ -37,16 +37,18 @@ def launch_setup(context: LaunchContext) -> list:
     else:
         # Phase 6: odometry from sensors -> EKF -> /odom; RTAB-Map corrects drift (map -> odom).
         odom_topic = '/odom'
+        # Camera (D435i colour + depth) visual odometry always runs; with the LiDAR, ICP scan
+        # matching runs too and is the main source (/rtabmap/odom); the camera's motion is
+        # fused by the EKF as a second source (/rtabmap/vis_odom).
         if use_lidar:
             nodes.append(Node(
                 package='rtabmap_odom', executable='icp_odometry', name='icp_odometry',
                 output='screen', parameters=[config, sim_time],
                 remappings=[('scan', '/scan'), ('odom', '/rtabmap/odom')]))
-        else:
-            nodes.append(Node(
-                package='rtabmap_odom', executable='rgbd_odometry', name='rgbd_odometry',
-                output='screen', parameters=[config, sim_time],
-                remappings=camera + [('odom', '/rtabmap/odom')]))
+        nodes.append(Node(
+            package='rtabmap_odom', executable='rgbd_odometry', name='rgbd_odometry',
+            output='screen', parameters=[config, sim_time],
+            remappings=camera + [('odom', '/rtabmap/vis_odom' if use_lidar else '/rtabmap/odom')]))
         nodes.append(Node(
             package='airmouse_nav', executable='range_to_z_node', name='range_to_z_node',
             output='screen', parameters=[sim_time]))
@@ -55,7 +57,11 @@ def launch_setup(context: LaunchContext) -> list:
             output='screen', parameters=[str(config_dir / 'ekf.yaml'), sim_time],
             remappings=[('odometry/filtered', '/odom')]))
         slam_params.update({
-            'Kp/MaxFeatures': '400',                # visual words for loop closure (Pi budget)
+            # No appearance-based loop closure: the maze repeats the same wall look, and one
+            # false "been here" match moved the map 4.5 m (Phase 6 trial). Revisits are
+            # confirmed by geometry only (LiDAR/depth proximity by space, below).
+            'Kp/MaxFeatures': '-1',
+            'RGBD/OptimizeMaxError': '1.0',         # reject links that bend the graph
             'Vis/MaxFeatures': '600',
             'Reg/Strategy': '1' if use_lidar else '0',          # refine links with ICP / visual
             # Do NOT refine consecutive links with ICP: matching flat 2D scans in 6 DoF shifted

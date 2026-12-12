@@ -22,6 +22,17 @@ ekf_node:
     odom0_pose_rejection_threshold: 5.0     # Mahalanobis: drop wild jumps
     odom0_twist_rejection_threshold: 5.0
 
+    # Camera visual odometry (RGB-D), when running together with the LiDAR: velocities only
+    # (vx, vy, vyaw). Its absolute pose would fight the LiDAR's; its motion adds a second
+    # independent opinion, and the EKF still has odometry if one of the two drops out.
+    odom1: /rtabmap/vis_odom
+    odom1_config: [false, false, false, false, false, false,
+                   true, true, false, false, false, true,
+                   false, false, false]
+    odom1_queue_size: 10
+    odom1_differential: false
+    odom1_twist_rejection_threshold: 3.0
+
     # Camera IMU: roll and pitch (attitude), angular velocity, horizontal acceleration.
     # The simulated IMU reports orientation; the real D435i does not, so on the drone
     # imu_filter_madgwick must run first (open issue in the Phase 6 handoff).

@@ -109,8 +109,8 @@ def main() -> int:
     try:
         while rclpy.ok() and (not args.duration or time.time() - t0 < args.duration):
             rclpy.spin_once(node, timeout_sec=0.1)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
+    except (KeyboardInterrupt, ExternalShutdownException, Exception):  # noqa: B014
+        pass   # Ctrl+C / SIGINT can arrive mid-spin; report what was recorded
     if len(est) < 2 or len(gt) < 2:
         print('POSE ERROR: not enough samples (is the stack running and airborne?)')
         return 1
