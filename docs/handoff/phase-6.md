@@ -3,8 +3,8 @@
 Phase 6 (Real Localization) removes ground truth from the stack. With `use_ground_truth:=false`
 the drone localizes with RTAB-Map odometry + EKF, and ground truth is recorded for scoring only.
 
-**Status on 2026-11-17: LiDAR mode works end to end; camera-only mode does not yet; the
-10-mission exit batch has not been run.** Do not tag `phase-6` until the batch is in.
+**Status on 2026-12-12: camera + LiDAR fused mode is the default (owner decision); it completes
+full missions. Camera-only mode is not supported. The 10-mission exit batch has not been run.** Do not tag `phase-6` until the batch is in.
 
 ## Exit criteria
 
@@ -18,6 +18,31 @@ the drone localizes with RTAB-Map odometry + EKF, and ground truth is recorded f
 - [x] Localization-loss failsafe: seen working in the camera-only runs (odometry lost → hover →
   recovered → resume; lost for 3 s → ABORT → landed). A scripted sensor-drop test is in the batch
 - [ ] Handoff complete, tagged `phase-6`
+
+## Update 2026-12-12: camera + LiDAR together (owner decision)
+
+The drone has an Intel RealSense D435i and a LiDAR, and both are used:
+
+- **Odometry:** LiDAR scan matching (`icp_odometry` → `/rtabmap/odom`, absolute x, y, yaw) and
+  camera visual odometry (`rgbd_odometry` → `/rtabmap/vis_odom`, velocities only) are both
+  fused by the EKF. Position counts as lost only when **both** stop.
+- **Failsafe values (owner):** `odometry_timeout 1.0 s`, `max_position_std 0.5 m`.
+- **No appearance-based loop closure** (`Kp/MaxFeatures -1`, `RGBD/OptimizeMaxError 1.0`):
+  the maze repeats the same wall look. One false "been here before" match moved the map 4.5 m;
+  a stricter version (400 words, 25 inliers, error 1.0) still accepted one and put the map
+  frame 137 m below the floor. Revisits are confirmed by geometry only.
+
+| Run (seed 1, LiDAR + camera) | Pose RMS | Max | Map wall agreement | Result |
+|---|---|---|---|---|
+| 7 min, plain walls | 0.049 m | 0.184 | n/a | exploring (time limit of the trial) |
+| 7 min, textured walls | 0.036 m | 0.103 | n/a | exploring |
+| **Full mission, textured walls** | **0.159 m** | 0.339 | **85.1%** | **DONE**, 6/6 survivors in view, 5/6 detected, home 0.18 m |
+
+Without loop closure the error grows with distance (0.159 m after 330 m), so the full-mission
+targets (0.10 m RMS, 90% map agreement) are **not met yet**. Next step: geometric loop closure
+with the LiDAR only (scan-to-map at revisits), or a 3-DoF graph that keeps the odometry's tilt.
+The detector gave false detections on the textured walls (75 of 95 detection frames had no
+survivor in view): report to the detection team.
 
 ## How to run
 
