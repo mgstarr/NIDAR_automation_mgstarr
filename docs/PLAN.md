@@ -28,8 +28,23 @@ read all of it before starting, then follow these rules.
    briefly the first time it appears.
 7. **Keep the contract.** Topic names, message types, frames and parameter names in this
    document are fixed. Changing one needs approval, and this document gets updated.
-8. **Out of scope for now:** obstacle-avoidance safety filter (CBF), survivor detection,
-   survivor tagging, and real-hardware drivers. The design leaves clean hooks for each.
+8. **Out of scope for now:** obstacle-avoidance safety filter (CBF) and real-hardware
+   drivers. The design leaves clean hooks for each. (Survivor detection and tagging were
+   added by the owner, see below.)
+
+## Owner decisions since the PDF
+
+Where this table and the rest of the plan disagree, this table wins.
+
+| Date | Decision |
+|---|---|
+| 2026-11-16 | **Survivor detection is part of the stack** (Phase 6 work): the detection team's model, `external/NIDAR-Automation`, wrapped by `src/airmouse_detection`. |
+| 2026-12-12 | Camera **and** LiDAR are both fitted and both used (Intel RealSense D435i). `odometry_timeout` 1.0 s, `max_position_std` 0.5 m. |
+| 2026-12-21 | **Camera-only flight is dropped.** Every criterion that says "without LiDAR" no longer applies (Phases 5, 6, 7; test T4). |
+| 2026-12-21 | **Survivor tagging is part of the stack:** the tagging team's library, `external/NIDAR-Tagging`, wrapped by `src/airmouse_tagging`. |
+| 2026-12-21 | Loop closure is off (`localization.launch.py`). |
+| 2026-12-21 | A full mission must take **at most 20 minutes** (`mission_time_limit` 1200 s; the competition allows 30). |
+| 2026-12-21 | No long unattended batches: missions are flown and reported **one at a time**. |
 
 ## Scope and end result
 
@@ -85,7 +100,7 @@ the entry and lands, all visible in Gazebo and RViz.
 | Item | Value |
 |---|---|
 | Onboard computer | Raspberry Pi 5, 8 GB, CPU only (4 cores) |
-| Primary sensor | Intel RealSense D435i, forward-facing; depth field of view 87° × 58°; reliable 0.3–3 m; built-in IMU; run at 424×240, 15 Hz |
+| Primary sensor | Intel RealSense D435i, forward-facing, **tilted 30° down** (the detection model was trained for that view); depth field of view 87° × 58°; reliable 0.3–3 m; built-in IMU; run at 424×240, 15 Hz |
 | Optional sensor | RPLIDAR C1 2D LiDAR: 360°, 12 m, 10 Hz. Electronics decides whether it is fitted; the stack must work with and without it (`use_lidar`) |
 | Height sensor | Downward rangefinder (model to be confirmed) |
 | Upward sensor | VL53L1X ToF, for the net ceiling |
@@ -158,6 +173,11 @@ drone, the same names come from the hardware drivers, so no navigation code chan
 | `/nav/cmd_vel_raw` | `geometry_msgs/TwistStamped` | controller → safety hook | 30 Hz |
 | `/cmd_vel` | `geometry_msgs/TwistStamped` | safety hook → drone (Gazebo plugin or flight-controller bridge) | 30 Hz |
 | `/mission/state` | `std_msgs/String` | explorer → everyone | on change |
+| `/detection/survivors` | `vision_msgs/Detection2DArray` | detector → tagger (boxes in the colour image, stamped with the picture time) | 5 Hz |
+| `/detection/image` | `sensor_msgs/Image` | detector → RViz, ground station (picture with boxes) | 5 Hz |
+| `/survivor_tagging/tags` | `survivor_tagging_msgs/SurvivorTagArray` | tagger → ground station (every survivor: position, grid cell, certainty) | on change |
+| `/survivor_tagging/markers` | `visualization_msgs/MarkerArray` | tagger → RViz | 1 Hz |
+| `/survivor_tagging/telemetry` | `survivor_tagging_msgs/TelemetryPacket` | tagger → radio link (25 bytes per survivor) | on change |
 
 **Velocity command convention.** `/cmd_vel` is in the body frame (`base_link`) using ROS's
 standard axes (REP 103): x forward, y left, z up, in m/s. Yaw rate is `angular.z` in rad/s.
@@ -171,6 +191,8 @@ Until the CBF filter exists, the safety hook is a pass-through from `/nav/cmd_ve
 | `/mission/start` | `std_srvs/Trigger` | IDLE → TAKEOFF |
 | `/mission/abort` | `std_srvs/Trigger` | Any state → ABORT (stop, hover, land in place) |
 | `/mission/return_home` | `std_srvs/Trigger` | Emergency recall → RETURN_HOME |
+| `/survivor_tagging/set_grid_registration` | `survivor_tagging_msgs/SetGridRegistration` | Moves the 1 m reference grid (official origin and direction) and puts every tag into its cell again |
+| `/survivor_tagging/commit_final_tags` | `survivor_tagging_msgs/CommitFinalTags` | Final survivor list |
 
 ### Frames (TF)
 
@@ -493,7 +515,9 @@ every free area, returns to the entry and lands.
      the chosen goal;
    - goal commitment: keep the current goal until it is reached, becomes invalid, or a
      new goal beats it by a margin (avoids flip-flopping);
-   - stuck rule: no progress toward a goal for a timeout → blacklist it and pick another.
+   - stuck rule: no progress toward a goal for a timeout → blacklist it and pick another;
+   - (added 2026-12-22) a moving drone cannot turn on the spot: a new path first follows the current
+     one for the time needed to plan and brake (`way_ahead`), and is planned from there.
 4. `core/mission.py`, the state machine:
    - IDLE → TAKEOFF (on `/mission/start`) → EXPLORE (altitude reached) →
      RETURN_HOME → LAND (at home) → DONE;
@@ -699,12 +723,14 @@ changes in the benchmark report.
 | `use_ground_truth` | false | launch arg | Use Gazebo's exact pose (Phases 2–5 only) |
 | `flight_altitude` | 1.2 m | controller.yaml | Cruise height |
 | `guarded_radius` | 0.30 m | planner.yaml | Drone radius including prop guards |
-| `safety_margin` | 0.10 m | planner.yaml | Extra clearance added to inflation |
+| `safety_margin` | 0.10 m | planner.yaml | Extra clearance added to inflation. Half of it, then none, where no view worth a flight (0.75 m²) or no way home can be reached with it: SLAM maps draw some walls too thick |
 | `grid_resolution` | 0.05 m | rtabmap.yaml | Map cell size |
 | `grid_height_band` | 0.2–2.2 m | rtabmap.yaml | Depth points used to build the 2D map |
 | `wall_cost_weight` | 2.0 | planner.yaml | How strongly paths prefer corridor centres |
 | `max_speed` | 0.6 m/s | controller.yaml | Horizontal speed limit (raise after Phase 7) |
-| `max_accel` | 0.5 m/s² | controller.yaml | Acceleration limit |
+| `max_accel` | 1.0 m/s² (plan: 0.5) | controller.yaml | Acceleration limit |
+| `max_yaw_accel` | 1.0 rad/s² | controller.yaml | How fast the turn rate may change |
+| `response_delay` / `response_lag` | 0.16 s / 0.45 s | controller.yaml | How late the drone follows a speed command (measured in Gazebo; measure again on the real drone). The controller sends its commands that much ahead |
 | `max_yaw_rate` | 0.8 rad/s | controller.yaml | Turn-rate limit (protects visual tracking) |
 | `lookahead_min` / `lookahead_max` | 0.3 / 0.8 m | controller.yaml | Pure pursuit look-ahead range |
 | `goal_tolerance_xy` / `goal_tolerance_yaw` | 0.15 m / 10° | controller.yaml | When a goal counts as reached |
@@ -713,15 +739,23 @@ changes in the benchmark report.
 | `replan_period` | 1.0 s | explorer.yaml | Exploration replanning rate |
 | `camera_hfov` | 87° | explorer.yaml | Camera horizontal field of view for coverage |
 | `coverage_range` | 2.5 m | explorer.yaml | How far the camera counts as "seeing" |
+| `coverage_min_range` | 0.7 m | explorer.yaml | Floor nearer than this does not count as seen: the detector hardly ever recognises a person that close |
 | `min_cluster_size` | 0.3 m of cells | explorer.yaml | Smaller frontier clusters are ignored |
+| `min_gain` | 0.1 m² | explorer.yaml | Leftovers that show less new area than this are not worth a flight |
 | `gain_weight` | 1.0 | explorer.yaml | Information gain vs travel cost trade-off |
 | `goal_switch_margin` | 20% | explorer.yaml | How much better a new goal must be to switch |
 | `stuck_timeout` | 10 s | explorer.yaml | No progress → blacklist goal |
-| `mission_time_limit` | 30 min | explorer.yaml | Competition limit |
+| `mission_time_limit` | 20 min (competition: 30) | explorer.yaml | The drone turns home in time to land before this |
 | `return_reserve` | 2 min | explorer.yaml | Spare time kept when deciding to return |
 | `return_safety_factor` | 1.5 | explorer.yaml | Multiplier on estimated home travel time |
 | `localization_lost_timeout` | 3 s | explorer.yaml | Hover, then ABORT if not recovered |
-| `arena_bounds` | From the maze generator (sim); measured on site (real) | explorer.yaml | Geofence used by the safety hook |
+| `arena_bounds` | From the maze generator (sim); measured on site (real) | explorer.yaml, tagging.yaml | Geofence used by the safety hook; corner of the survivor grid |
+| `confidence` / `rate` | 0.403 / 5 Hz | detection.yaml | Survivor detector: threshold of the detection team, pictures checked per second |
+| `min_sightings` | 5 | tagging.yaml | Pictures of a survivor before its tag counts |
+| `candidate_timeout` | 60 s | tagging.yaml | Something seen less often is forgotten after this |
+| `sighting_sigma` | 0.2 m | tagging.yaml | How far off a single sighting can be; decides how sightings are averaged into one tag |
+| `ignore_walls` | true | tagging.yaml | Inside a detection box, points on a wall of our own map do not count as person: a wall behind or in front is not measured instead, and a detection with only wall in it is ignored |
+| `align_to_walls` | true | tagging.yaml | Lay the 1 m grid along the walls on the map, which is turned by up to 1° (switch off to trust the map's own direction) |
 
 ## Open decisions and risks
 

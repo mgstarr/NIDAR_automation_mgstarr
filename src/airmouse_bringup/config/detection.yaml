@@ -6,4 +6,5 @@ survivor_detector_node:
     confidence: 0.403
     image_size: 416
     device: "cpu"         # like the Raspberry Pi; "cuda:0" on a GPU machine
-    rate: 3.0             # Hz; frames in between are skipped
+    rate: 5.0             # Hz; frames in between are skipped (45 ms each on the PC)
+    wall_filter: true     # drop boxes that are only a pattern on a wall (interim; needs depth)

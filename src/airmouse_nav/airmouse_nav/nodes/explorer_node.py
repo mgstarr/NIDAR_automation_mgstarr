@@ -37,6 +37,7 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
@@ -52,8 +53,8 @@ from airmouse_nav.core.grid_utils import (GridInfo, build_planning_grid, cell_to
                                           world_to_cell)
 from airmouse_nav.core.mission import (Mission, State, Trigger, localization_status,
                                        should_return)
-from airmouse_nav.core.viewpoint import (ExplorationPlanner, ExplorerParams, dijkstra_costs,
-                                         relaxed_margins)
+from airmouse_nav.core.viewpoint import (BRAKE_TIME, ExplorationPlanner, ExplorerParams,
+                                         dijkstra_costs, joined, relaxed_margins, way_ahead)
 
 NODE_NAME = 'explorer_node'
 TICK = 0.1                 # s
@@ -61,6 +62,7 @@ LOOK_STEPS = 4             # look-around: four 90-degree turns
 ABORT_HOLD = 2.0           # s of hover before landing in place
 TURN_TIMEOUT = 8.0         # s: give up a turn-on-arrival that does not finish
 HOME_SNAP_RADIUS = 0.6     # m: land this close to home if the home cell itself is blocked
+ANSWER_TIME = 0.3          # s after a new path or state in which 'reached' may belong to the one before
 
 
 def yaw_of(q) -> float:
@@ -75,7 +77,7 @@ class ExplorerNode(Node):
         super().__init__(NODE_NAME)
         d = lambda name, default: self.declare_parameter(name, default).value  # noqa: E731
         self.replan_period = d('replan_period', 1.0)
-        self.time_limit = d('mission_time_limit', 1800.0)
+        self.time_limit = d('mission_time_limit', 1200.0)
         self.reserve = d('return_reserve', 120.0)
         self.safety_factor = d('return_safety_factor', 1.5)
         self.loc_timeout = d('localization_lost_timeout', 3.0)
@@ -96,7 +98,9 @@ class ExplorerNode(Node):
         self.p = ExplorerParams(
             camera_hfov=math.radians(d('camera_hfov', 87.0)),
             coverage_range=d('coverage_range', 2.5),
+            coverage_min_range=d('coverage_min_range', 0.3),
             min_cluster_size=int(d('min_cluster_size', 6)),
+            min_gain=d('min_gain', 0.0),
             gain_weight=d('gain_weight', 1.0),
             goal_switch_margin=d('goal_switch_margin', 0.2),
             stuck_timeout=d('stuck_timeout', 10.0),
@@ -114,6 +118,9 @@ class ExplorerNode(Node):
         self.controller_state = ''
         self.pose = None              # (x, y, z, yaw)
         self.pose_time = -math.inf    # wall time of the last good pose
+        self.pose_stamp = -math.inf   # time the last pose is from
+        self.speed = 0.0              # m/s, horizontal, from the last two poses
+        self.plan_time = 0.15         # s, how long planning takes here: the slowest of late
         self.home = None
         self.home_target = None       # landing point (home, or the nearest safe cell to it)
         self.t_start = None
@@ -121,13 +128,13 @@ class ExplorerNode(Node):
         self.path_points: list[tuple[float, float, float]] = []
         self.path_yaw: float | None = None
         self.last_publish = 0.0
+        self.path_since = 0.0         # time of the newest path (not of its repetitions) or state
         self.next_replan = 0.0
         self.look_step = 0
         self.turning_to: float | None = None
         self.turn_started = 0.0
         self.home_costs = None
         self.home_costs_t = -math.inf
-        self.seen_following = False
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -179,8 +186,10 @@ class ExplorerNode(Node):
     def on_controller(self, msg: String) -> None:
         """Track the controller's state (following / reached / ...)."""
         self.controller_state = msg.data
-        if msg.data == 'following':
-            self.seen_following = True
+
+    def arrived(self) -> bool:
+        """The controller is at the end of the newest path (it reports 30 times a second)."""
+        return self.controller_state == 'reached' and self.now() - self.path_since > ANSWER_TIME
 
     def on_sensor_odometry(self, msg: Odometry) -> None:
         """RTAB-Map odometry: valid unless it reports "lost" (covariance >= 9999)."""
@@ -240,7 +249,10 @@ class ExplorerNode(Node):
             pass
         stamp = Time.from_msg(tf.header.stamp).nanoseconds * 1e-9
         if self.now() - stamp <= self.loc_timeout:
-            self.pose = (t.x, t.y, z, yaw_of(tf.transform.rotation))
+            if self.pose is not None and stamp > self.pose_stamp:
+                self.speed = min(self.max_speed, math.hypot(t.x - self.pose[0], t.y - self.pose[1])
+                                 / (stamp - self.pose_stamp))
+            self.pose, self.pose_stamp = (t.x, t.y, z, yaw_of(tf.transform.rotation)), stamp
             self.pose_time = self.now()
 
     # ------------------------------------------------------------------ services
@@ -277,7 +289,9 @@ class ExplorerNode(Node):
         if new != old:
             self.get_logger().info(f'mission: {old.value} --{trigger.value}--> {new.value}')
             self.state_since = self.now()
-            self.path_points, self.seen_following = [], False
+            self.path_since = self.now()
+            if new != State.RETURN_HOME:      # the way home starts on the current path (way_ahead)
+                self.path_points = []
             self.next_replan = 0.0
             self.turning_to = None
             if new == State.ABORT:
@@ -312,15 +326,14 @@ class ExplorerNode(Node):
                 ps.pose.orientation.z, ps.pose.orientation.w = math.sin(h / 2), math.cos(h / 2)
             msg.poses.append(ps)
         self.path_pub.publish(msg)
-        self.last_publish = self.now()
-        self.seen_following = False
+        self.last_publish = self.path_since = self.now()
 
     def republish(self) -> None:
         """Keep the current path fresh for the controller's path_timeout."""
         if self.path_points and self.now() - self.last_publish > 0.5:
-            seen = self.seen_following
+            since = self.path_since
             self.publish_path(self.path_points, self.path_yaw)
-            self.seen_following = seen
+            self.path_since = since
 
     def publish_slow(self) -> None:
         """1 Hz: state, coverage grid."""
@@ -387,9 +400,10 @@ class ExplorerNode(Node):
             m = self.map_msg
             grid = grid_from_occupancy(m.data, m.info.width, m.info.height)
             if grid.shape == self.coverage.seen.shape:
-                self.coverage.update(grid, x, y, yaw, self.p.camera_hfov, self.p.coverage_range)
+                self.coverage.update(grid, x, y, yaw, self.p.camera_hfov, self.p.coverage_range,
+                                     self.p.coverage_min_range)
 
-        reached = self.seen_following and self.controller_state == 'reached'
+        reached = self.arrived()
         if st == State.TAKEOFF:
             if not self.path_points:
                 self.publish_path([(x, y, z), (x, y, self.flight_altitude)], yaw)
@@ -449,11 +463,14 @@ class ExplorerNode(Node):
         info = self.grid_info(m)
         grid = self.outside_blocked(grid, info)
         t0 = time.perf_counter()
-        dec = self.explorer.replan(grid, info, (x, y, yaw), self.now(), self.coverage.seen)
+        lead = self.lead(x, y, grid, info)
+        dec = self.explorer.replan(grid, info, (*lead[-1], yaw), self.now(), self.coverage.seen)
         dt = time.perf_counter() - t0
+        self.plan_time = max(dt, 0.9 * self.plan_time)
         self.publish_frontiers(dec)
         if dec.done:
-            self.get_logger().info(f'exploration complete: {dec.reason}')
+            self.get_logger().info(f'exploration complete: {self.mapped(m, info):.0%} of the arena is on '
+                                   f'the map ({dec.reason})')
             self.change(Trigger.EXPLORATION_DONE)
             return
         if dec.reason:
@@ -472,10 +489,8 @@ class ExplorerNode(Node):
                 self.publish_path([(x, y, self.flight_altitude)] * 2, yaw + math.pi / 4)
             return
         g = dec.goal
-        pts = [(px, py, self.flight_altitude) for px, py in dec.plan.path]
-        if math.hypot(pts[0][0] - x, pts[0][1] - y) > 0.05:
-            pts.insert(0, (x, y, self.flight_altitude))
-        self.publish_path(pts, g.yaw if self.use_lidar else None)
+        self.publish_path([(px, py, self.flight_altitude) for px, py in joined(lead, dec.plan)],
+                          g.yaw if self.use_lidar else None)
         goal = PoseStamped()
         goal.header.frame_id = 'map'
         goal.header.stamp = self.get_clock().now().to_msg()
@@ -487,15 +502,22 @@ class ExplorerNode(Node):
             f'path {dec.plan.length:.1f} m, replan {1e3 * dt:.0f} ms',
             throttle_duration_sec=5.0)
 
+    def lead(self, x: float, y: float, grid, info) -> list[tuple[float, float]]:
+        """What the drone still flies of its current path before it can turn; a new one starts there."""
+        return way_ahead(self.path_points, (x, y), self.speed * (BRAKE_TIME + self.plan_time), grid, info,
+                         self.p.guarded_radius)
+
     def budget_low(self, grid, info, x, y) -> bool:
         """Return-budget rule with a Dijkstra search from home (refreshed every 10 s)."""
         r, c = world_to_cell(info, x, y)
         stale = self.home_costs is None or self.home_costs.shape != grid.shape
         if stale or self.now() - self.home_costs_t > 10.0 or not np.isfinite(self.home_costs[r, c]):
             g = clear_unknown_around(grid, info, self.home, self.p.clear_radius)
-            pg = build_planning_grid(g, info, self.p.guarded_radius, self.p.safety_margin,
-                                     self.p.wall_cost_range)
-            self.home_costs = dijkstra_costs(pg, self.home, self.p.wall_cost_weight)
+            for margin in relaxed_margins(self.p.safety_margin):     # tight passages, if need be
+                pg = build_planning_grid(g, info, self.p.guarded_radius, margin, self.p.wall_cost_range)
+                self.home_costs = dijkstra_costs(pg, self.home, self.p.wall_cost_weight)
+                if np.isfinite(self.home_costs[r, c]):
+                    break
             self.home_costs_t = self.now()
         hc = self.home_costs[r, c]
         if not np.isfinite(hc):
@@ -519,6 +541,7 @@ class ExplorerNode(Node):
         m = self.map_msg
         info = self.grid_info(m)
         grid = self.outside_blocked(grid_from_occupancy(m.data, m.info.width, m.info.height), info)
+        lead = self.lead(x, y, grid, info)
         grid = clear_unknown_around(grid, info, (x, y), self.p.clear_radius)
         grid = clear_unknown_around(grid, info, self.home, self.p.clear_radius)
         r, c = world_to_cell(info, *self.home)
@@ -535,7 +558,7 @@ class ExplorerNode(Node):
                     k = int(np.argmin(d2))
                     if d2[k] * info.resolution ** 2 <= HOME_SNAP_RADIUS ** 2:
                         target = cell_to_world(info, int(free[k, 0]), int(free[k, 1]))
-            res = plan(pg, (x, y), target, wall_cost_weight=self.p.wall_cost_weight)
+            res = plan(pg, lead[-1], target, wall_cost_weight=self.p.wall_cost_weight)
             if res.success:
                 break
         self.home_target = target
@@ -545,10 +568,14 @@ class ExplorerNode(Node):
         if not res.success:
             self.get_logger().warn(f'no path home: {res.reason}', throttle_duration_sec=5.0)
             return
-        pts = [(px, py, self.flight_altitude) for px, py in res.path]
-        pts.insert(0, (x, y, self.flight_altitude))
-        pts.append((target[0], target[1], self.flight_altitude))
-        self.publish_path(pts, None)
+        self.publish_path([(px, py, self.flight_altitude) for px, py in joined(lead, res) + [target]], None)
+
+    def mapped(self, msg: OccupancyGrid, info: GridInfo) -> float:
+        """Share of the arena that is known on the map (walls, people and floor)."""
+        grid = grid_from_occupancy(msg.data, info.cols, info.rows)
+        inside = self.outside_blocked(np.zeros_like(grid), info) == 0
+        xa, xb, ya, yb = self.bounds
+        return float(np.count_nonzero(inside & (grid >= 0))) * info.resolution ** 2 / ((xb - xa) * (yb - ya))
 
     def outside_blocked(self, grid: np.ndarray, info: GridInfo) -> np.ndarray:
         """Cells outside arena_bounds count as occupied (never explore outside the arena)."""
@@ -572,7 +599,7 @@ def main(args: list[str] | None = None) -> None:
     node = ExplorerNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()

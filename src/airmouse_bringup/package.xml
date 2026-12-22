@@ -19,6 +19,7 @@
   <exec_depend>depth_image_proc</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <exec_depend>airmouse_detection</exec_depend>
+  <exec_depend>airmouse_tagging</exec_depend>
   <exec_depend>rtabmap_slam</exec_depend>
   <exec_depend>rtabmap_odom</exec_depend>
   <exec_depend>robot_localization</exec_depend>

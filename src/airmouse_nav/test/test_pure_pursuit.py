@@ -187,3 +187,46 @@ def test_stop_holds_position_when_airborne() -> None:
     assert not cmd.active and cmd.vx < -0.05
     pp.stop(Pose(1.0, 0.0, 0.05, 0.0))
     assert pp.update(Pose(1.1, 0.0, 0.05, 0.0), DT)[:3] == (0, 0, 0)
+
+
+def change_of_goal(params: PursuitParams, ahead: float = 0.0) -> tuple[float, float]:
+    """Fly along +x at full speed, then get a path along +y (the explorer changed its goal) that
+    leaves the old one `ahead` metres further on: how far the drone still slides in +x, and how far it
+    gets from both paths at once. It answers like the Gazebo drone: 0.16 s delay, 0.45 s lag."""
+    pp = PurePursuit(params)
+    pp.set_path([(0, 0, 1.2), (9, 0, 1.2)])
+    x = y = vx = vy = 0.0
+    on_the_way = [(0.0, 0.0)] * 5
+    x_switch, slide, stray = None, 0.0, 0.0
+    for k in range(400):
+        if x > 4.0 and x_switch is None:
+            x_switch = x + ahead
+            pp.set_path([(x, y, 1.2), (x_switch, y, 1.2), (x_switch, y + 4, 1.2)])
+        cmd = pp.update(Pose(x, y, 1.2, 0.0), DT)
+        on_the_way.append((cmd.vx, cmd.vy))
+        ux, uy = on_the_way.pop(0)
+        vx += (ux - vx) * DT / 0.45
+        vy += (uy - vy) * DT / 0.45
+        x, y = x + vx * DT, y + vy * DT
+        if x_switch is not None:
+            slide, stray = max(slide, x - x_switch), max(stray, min(abs(y), abs(x - x_switch)))
+    assert y > 2.0                      # it did fly the new path
+    return slide, stray
+
+
+def test_response_correction_cuts_the_overshoot() -> None:
+    """With the drone's delay and lag known to the controller, a change of direction overshoots
+    much less. Best possible: 0.6 m/s x 0.16 s + 0.18 m to brake at 1 m/s^2 = 0.28 m."""
+    late, _ = change_of_goal(PursuitParams(max_accel=1.0))
+    led, _ = change_of_goal(PursuitParams(max_accel=1.0, response_delay=0.16, response_lag=0.45))
+    assert late > 0.45 and led < 0.32
+
+
+def test_change_of_goal_stays_on_checked_floor() -> None:
+    """Only near the old path or near the new one the floor is known to be free (2026-12-22: turning
+    at full speed took the drone 0.27 m from both, and to a wall end). A new path that leaves the old
+    one where the drone can turn (viewpoint.way_ahead, 0.7 s ahead) is followed closely."""
+    drone = PursuitParams(max_accel=1.0, response_delay=0.16, response_lag=0.45)
+    slide, stray = change_of_goal(drone, ahead=0.7 * drone.max_speed)
+    assert slide < 0.05 and stray < 0.05
+    assert change_of_goal(drone)[1] < 0.22        # without that: at least brake before turning

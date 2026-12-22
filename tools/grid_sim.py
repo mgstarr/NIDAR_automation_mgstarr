@@ -3,19 +3,23 @@
 
 The ground-truth maze comes from the maze generator (same seed = same maze as in Gazebo).
 A simulated camera (camera_hfov, 0.3-3.0 m) and, optionally, a 360-degree LiDAR (0.05-3.0 m)
-reveal it into a map (-1 unknown, 0 free, 100 occupied). The same core modules as the explorer
-node then run the mission: take-off, 360-degree look-around, EXPLORE (viewpoints + A*),
-RETURN_HOME, LAND. The drone moves kinematically along each A* path at `speed`, turning at
-max_yaw_rate (heading modes as in PLAN.md).
+reveal it into a map (-1 unknown, 0 free, 100 occupied). The same core modules as in flight then
+run the mission: take-off, look-around, EXPLORE (viewpoints + A*), RETURN_HOME, LAND. The real
+path follower (PurePursuit, 30 Hz) steers a drone that answers its commands as late as the one in
+Gazebo does (class Drone). Not simulated: position errors, height. The map is perfect, unless --smear
+draws the walls up to 0.15 m too thick in places that change with time, as a SLAM map does: 1 m
+corridors then close for the full safety margin now and then.
+
+The command line uses the settings the drone flies with (airmouse_bringup/config/*.yaml).
 
 Usage:
-    python3 tools/grid_sim.py --seeds 1-50 [--lidar false] [--quiet]
+    python3 tools/grid_sim.py --seeds 1-50 [--lidar false] [--smear] [--quiet]
     python3 tools/grid_sim.py --seeds 3 --plot /tmp/seed3.png      # map + coverage + track
 
 Checks per run: every room >= 95% seen (of the room cells the camera can see from some pose
-the drone may fly to: World.seeable; the raw share of all room cells is reported too), every survivor hit by a camera ray, ends at home
-(within 0.3 m) and landed, never in a cell that was blocked or unknown on the planning grid when
-it entered it, and true wall clearance always >= guarded_radius.
+the drone may fly to: World.seeable; the raw share of all room cells is reported too), every
+survivor hit by a camera ray, ends at home (within 0.3 m) and landed, and never closer to a
+wall, a survivor or unknown space than guarded_radius (the drone's own radius).
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import importlib.util
 import math
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,8 +43,10 @@ from airmouse_nav.core.coverage import Coverage, ray_cells  # noqa: E402
 from airmouse_nav.core.grid_utils import (GridInfo, build_planning_grid,  # noqa: E402
                                           clear_unknown_around, world_to_cell)
 from airmouse_nav.core.mission import Mission, State, Trigger, should_return  # noqa: E402
-from airmouse_nav.core.viewpoint import (ExplorationPlanner, ExplorerParams,  # noqa: E402
-                                         dijkstra_costs)
+from airmouse_nav.core.pure_pursuit import Pose, PurePursuit, PursuitParams  # noqa: E402
+from airmouse_nav.core.viewpoint import (BRAKE_TIME, ExplorationPlanner,  # noqa: E402
+                                         ExplorerParams, dijkstra_costs, joined, relaxed_margins,
+                                         way_ahead)
 
 _spec = importlib.util.spec_from_file_location(
     'generate_maze', REPO / 'src' / 'airmouse_description' / 'scripts' / 'generate_maze.py')
@@ -47,12 +54,32 @@ gm = importlib.util.module_from_spec(_spec)
 sys.modules['generate_maze'] = gm
 _spec.loader.exec_module(gm)
 
+CONFIG = REPO / 'src' / 'airmouse_bringup' / 'config'
 MARGIN = 1.0              # m of open floor simulated around the arena (outside the entry)
 SURVIVOR_RADIUS = 0.20
-CAMERA_MIN_RANGE = 0.3
+CAMERA_MIN_RANGE = 0.3    # m, depth camera
 SENSOR_RANGE = 3.0        # depth / LiDAR range used for mapping (Grid/RangeMax)
-DT = 0.25                 # s per simulation step
+DT = 0.2                  # s per simulation step (sensing, mission logic)
+CONTROL_STEPS = 6         # controller steps per simulation step (30 Hz)
 LANDING_TIME = 15.0       # s (owner approved)
+ALTITUDE = 1.2            # m
+# How late the Gazebo drone follows its commands (fitted to a recorded flight, 2026-12-21):
+SPEED_DELAY, SPEED_LAG, TURN_LAG = 0.16, 0.45, 0.55     # s
+PLAN_TIME = 0.15          # s a replan takes in explorer_node, at least; here it costs no time
+
+
+def flight_settings() -> tuple[ExplorerParams, PursuitParams, float]:
+    """What the drone flies with (config/*.yaml): explorer, path follower, time limit in s."""
+    import yaml
+    values = {}
+    for name, node in (('planner', '/**'), ('controller', '/**'), ('explorer', 'explorer_node')):
+        values |= yaml.safe_load((CONFIG / f'{name}.yaml').read_text())[node]['ros__parameters']
+    for name in ('camera_hfov', 'goal_tolerance_yaw'):      # the files use degrees
+        values[name] = math.radians(values[name])
+
+    def pick(cls):
+        return cls(**{k: v for k, v in values.items() if k in cls.__dataclass_fields__})
+    return pick(ExplorerParams), pick(PursuitParams), values['mission_time_limit']
 
 
 @dataclass
@@ -70,10 +97,12 @@ class SimResult:
     room_seeable: list[float] = field(default_factory=list)  # seen / seeable room cells
     survivors_seen: int = 0
     survivors: int = 0
+    looks: list[float] = field(default_factory=list)    # s each survivor was well in view
     coverage: float = 0.0           # seen fraction of true free cells inside the arena
     home_error: float = math.inf
     violations: list[str] = field(default_factory=list)
     min_clearance: float = math.inf
+    close_time: float = 0.0         # s spent within 5 cm of touching something
     wall_time: float = 0.0
     track: list[tuple[float, float]] = field(default_factory=list)
 
@@ -131,6 +160,7 @@ class World:
         free = ~self.occ & self.arena
         step = 3   # every 3rd cell (0.15 m) in each direction is a viewing position
         visible = np.zeros(self.occ.shape, bool)
+        checked = np.zeros(self.occ.shape, bool)   # seen from coverage_min_range or more
         known_occ = np.zeros(self.occ.shape, bool)
         used = np.zeros(self.occ.shape, bool)      # viewing positions already cast from
 
@@ -139,6 +169,10 @@ class World:
             hit = base[rows, cols] >= 50
             known_occ[rows[hit], cols[hit]] = True
             visible[rows[~hit], cols[~hit]] = True
+            far = np.hypot(self.info.origin_x + (cols + 0.5) * self.info.resolution - x,
+                           self.info.origin_y + (rows + 0.5) * self.info.resolution - y) \
+                >= p.coverage_min_range
+            checked[rows[far], cols[far]] = True
 
         look(0.0, 0.0)
         for _ in range(200):
@@ -158,30 +192,97 @@ class World:
                 look(self.info.origin_x + (c + 0.5) * self.info.resolution,
                      self.info.origin_y + (r + 0.5) * self.info.resolution)
             used |= new
-        self._seeable = visible & free
+        self._seeable = checked & free
         return self._seeable
 
     def sense(self, grid: np.ndarray, x: float, y: float, yaw: float, hfov: float,
-              lidar: bool) -> set[int]:
-        """Reveal truth into `grid` from the camera (and LiDAR). Returns survivor ids hit."""
-        hits = set()
-        views = [(hfov, True)] + ([(2 * math.pi, False)] if lidar else [])
-        for fov, camera in views:
-            rows, cols = ray_cells(self.truth, self.info, x, y, yaw, fov, SENSOR_RANGE)
-            if camera:
-                d = np.hypot(self.info.origin_x + (cols + 0.5) * self.info.resolution - x,
-                             self.info.origin_y + (rows + 0.5) * self.info.resolution - y)
-                near = d < CAMERA_MIN_RANGE
-                rows, cols = rows[~near], cols[~near]
-                ids = self.survivor_id[rows, cols]
-                hits |= {int(i) for i in ids[ids >= 0]}
+              lidar: bool) -> None:
+        """Reveal truth into `grid` from the camera (and LiDAR)."""
+        for fov, nearest in [(hfov, CAMERA_MIN_RANGE)] + [(2 * math.pi, 0.0)] * lidar:
+            rows, cols = ray_cells(self.truth, self.info, x, y, yaw, fov, SENSOR_RANGE,
+                                   min_range=nearest)
             grid[rows, cols] = self.truth[rows, cols]
-        return hits
+
+    def in_view(self, x: float, y: float, yaw: float, p: ExplorerParams) -> set[int]:
+        """Survivors the detector can recognise from here (same view as for the coverage)."""
+        ids = self.survivor_id[ray_cells(self.truth, self.info, x, y, yaw, p.camera_hfov,
+                                         p.coverage_range, min_range=p.coverage_min_range)]
+        return {int(i) for i in ids[ids >= 0]}
+
+
+class Smear:
+    """Walls drawn too thick, like on a SLAM map: 0 to 3 cells, different from place to place, slowly
+    changing. Two such walls opposite each other leave 0.70 m or more of a 1 m corridor."""
+
+    PERIOD = 20.0       # s from one pattern to the next
+    LEVELS = (0.5, 0.8, 0.95)       # share of the places with less than 1, 2, 3 extra cells
+
+    def __init__(self, w: World) -> None:
+        from scipy import ndimage
+        self.near = np.ceil(ndimage.distance_transform_cdt(~w.occ, 'chessboard'))      # cells to a wall
+        self.rng, self.filter = np.random.default_rng(w.maze.config.seed), ndimage.gaussian_filter
+        self.patterns: list[np.ndarray] = []
+
+    def pattern(self, k: int) -> np.ndarray:
+        """Smooth random field no. k with values spread evenly over 0..1."""
+        while len(self.patterns) <= k:
+            f = self.filter(self.rng.standard_normal(self.near.shape), 8)
+            self.patterns.append(np.argsort(np.argsort(f, axis=None)).reshape(f.shape) / f.size)
+        return self.patterns[k]
+
+    def draw(self, grid: np.ndarray, t: float) -> np.ndarray:
+        """Copy of the map with the walls smeared as they are at time t."""
+        k, part = int(t // self.PERIOD), (t % self.PERIOD) / self.PERIOD
+        extra = np.digitize((1 - part) * self.pattern(k) + part * self.pattern(k + 1), self.LEVELS)
+        out = grid.copy()
+        out[(grid == 0) & (self.near <= extra)] = 100
+        return out
+
+
+class Drone:
+    """The path follower and a drone that answers it like the one in Gazebo."""
+
+    def __init__(self, params: PursuitParams) -> None:
+        self.p, self.pp = params, PurePursuit(params)
+        self.x = self.y = self.yaw = 0.0
+        self.vx = self.vy = self.turn = 0.0
+        self.on_the_way = deque([(0.0, 0.0)] * round(SPEED_DELAY * CONTROL_STEPS / DT))
+        self.reached = False
+
+    def lead(self, grid: np.ndarray, info: GridInfo, radius: float) -> list[tuple[float, float]]:
+        """What is still flown of the current path (as explorer_node does)."""
+        length = math.hypot(self.vx, self.vy) * (BRAKE_TIME + PLAN_TIME)
+        return way_ahead(self.pp.points, (self.x, self.y), length, grid, info, radius)
+
+    def go(self, points: list[tuple[float, float]], yaw: float | None) -> None:
+        """New path (one point = turn on the spot)."""
+        points = points if len(points) > 1 else points * 2
+        self.pp.set_path([(x, y, ALTITUDE) for x, y in points], yaw)
+        self.reached = False
+
+    def fly(self) -> float:
+        """Fly for DT; returns the distance flown."""
+        dt, flown = DT / CONTROL_STEPS, 0.0
+        for _ in range(CONTROL_STEPS):
+            c = self.pp.update(Pose(self.x, self.y, ALTITUDE, self.yaw), dt)
+            self.reached = self.reached or c.reached
+            k = min(1.0, self.p.max_speed / max(1e-9, math.hypot(c.vx, c.vy)))   # safety hook
+            self.on_the_way.append((c.vx * k, c.vy * k))
+            ux, uy = self.on_the_way.popleft()
+            self.vx += (ux - self.vx) * dt / SPEED_LAG
+            self.vy += (uy - self.vy) * dt / SPEED_LAG
+            self.turn += (c.yaw_rate - self.turn) * dt / TURN_LAG
+            self.x += self.vx * dt
+            self.y += self.vy * dt
+            self.yaw += self.turn * dt
+            flown += math.hypot(self.vx, self.vy) * dt
+        return flown
 
 
 def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
-        speed: float = 0.5, time_limit: float = 1800.0, record: bool = False) -> SimResult:
-    """Simulate one full mission."""
+        control: PursuitParams | None = None, time_limit: float = 1800.0,
+        record: bool = False, stop_after: float = math.inf, smear: bool = False) -> SimResult:
+    """Simulate one mission: a full one, or its first `stop_after` seconds (quick comparisons)."""
     t_wall = time.time()
     p = params or ExplorerParams()
     w = World(seed)
@@ -191,163 +292,111 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
     ex = ExplorationPlanner(p)
     mission = Mission()
     res = SimResult(seed, use_lidar, rooms=len(w.rooms), survivors=len(w.maze.survivors))
-    x, y, yaw, t = 0.0, 0.0, 0.0, 0.0
-    home = (0.0, 0.0)
-    seen_surv: set[int] = set()
-    max_yaw_rate = 0.8
-    path: list[tuple[float, float]] = []
-    goal_yaw = None
-    next_replan = 0.0
-    look_left = 2 * math.pi
+    smeared = Smear(w) if smear else None
+    drone = Drone(control or PursuitParams())
+    t, home = 0.0, (0.0, 0.0)
+    looks = [0.0] * len(w.maze.survivors)
+    next_look = next_replan = 0.0
+    known_at_plan = 0
+    look_left = 4                         # look-around: four 90-degree turns
+    turning = False                       # no-LiDAR mode: turning to the view after arriving
     home_costs, home_costs_t = None, -math.inf
-    fence = (w.bounds[0] + p.guarded_radius, w.bounds[1] - p.guarded_radius,
-             w.bounds[2] + p.guarded_radius, w.bounds[3] - p.guarded_radius)
 
-    def sense() -> None:
-        nonlocal seen_surv
-        seen_surv |= w.sense(grid, x, y, yaw, p.camera_hfov, use_lidar)
-        cov.update(grid, x, y, yaw, p.camera_hfov, p.coverage_range)
-
-    def turn_towards(target: float) -> None:
-        nonlocal yaw
-        err = math.remainder(target - yaw, 2 * math.pi)
-        yaw += max(-max_yaw_rate * DT, min(max_yaw_rate * DT, err))
-
-    def step_along(goal_yaw_now: float | None) -> bool:
-        """Move DT along `path`; returns True when the path end is reached."""
-        nonlocal x, y
-        dist = speed * DT
-        while path and dist > 0:
-            gx, gy = path[0]
-            d = math.hypot(gx - x, gy - y)
-            if d <= dist:
-                res.path_length += d
-                x, y = gx, gy
-                dist -= d
-                path.pop(0)
-            else:
-                x += (gx - x) * dist / d
-                y += (gy - y) * dist / d
-                res.path_length += dist
-                dist = 0
-        if path:
-            heading = math.atan2(path[0][1] - y, path[0][0] - x)
-            near_end = math.hypot(path[-1][0] - x, path[-1][1] - y) < 1.0
-            turn_towards(goal_yaw_now if (use_lidar and near_end and goal_yaw_now is not None)
-                         else heading)
-        return not path
-
-    def check_cell(pg) -> None:
-        r, c = world_to_cell(info, x, y)
-        if w.clearance[r, c] < p.guarded_radius - 1e-6:
-            res.violations.append(f't={t:.0f}s clearance {w.clearance[r, c]:.2f} m')
-        if pg is not None and pg.blocked[r, c] and not near_start(pg):
-            res.violations.append(f't={t:.0f}s entered a blocked/unknown cell at ({x:.2f},{y:.2f})')
-        res.min_clearance = min(res.min_clearance, float(w.clearance[r, c]))
-
-    start_cell = {'xy': None}
-
-    def near_start(pg) -> bool:
-        # The first point of a path may be the drone's snapped-out-of-inflation start.
-        return start_cell['xy'] is not None and math.hypot(x - start_cell['xy'][0],
-                                                           y - start_cell['xy'][1]) < 0.5
+    def around(center: tuple[float, float], g: np.ndarray, margin: float):
+        return build_planning_grid(clear_unknown_around(g, info, center, p.clear_radius), info,
+                                   p.guarded_radius, margin, p.wall_cost_range)
 
     mission.handle(Trigger.START)
-    sense()
-    pg_now = None
-    while t < time_limit + 600 and mission.state not in (State.DONE, State.ABORT):
-        st = mission.state
-        if st == State.TAKEOFF:
-            t += 5.0                      # climb to 1.2 m at 0.3 m/s (+ margin)
-            mission.handle(Trigger.ALTITUDE_REACHED)
+    while t < min(stop_after, time_limit + 600) and mission.state != State.DONE:
+        st, x, y, yaw = mission.state, drone.x, drone.y, drone.yaw
+        if st in (State.TAKEOFF, State.LAND):
+            t += 5.0                      # 1.2 m at 0.3 m/s (+ margin)
+            mission.handle(Trigger.ALTITUDE_REACHED if st == State.TAKEOFF else Trigger.LANDED)
             continue
+        if t >= next_look:                # the map is updated twice a second in flight
+            next_look = t + 0.4
+            w.sense(grid, x, y, yaw, p.camera_hfov, use_lidar)
+            for k in w.in_view(x, y, yaw, p):
+                looks[k] += 0.4
+            cov.update(grid, x, y, yaw, p.camera_hfov, p.coverage_range, p.coverage_min_range)
+            g = outside_blocked(smeared.draw(grid, t) if smeared else grid, w)
+            known = int(np.count_nonzero(g >= 0))
+        r, c = world_to_cell(info, x, y)
         if st == State.EXPLORE and look_left > 0:
-            turn = min(max_yaw_rate * DT, look_left)
-            yaw += turn
-            look_left -= turn
-            t += DT
-            sense()
-            continue
-        if st == State.EXPLORE:
-            if not (fence[0] <= x <= fence[1] and fence[2] <= y <= fence[3]):
-                mission.handle(Trigger.GEOFENCE_BREACH)
-                break
-            if t >= next_replan or not path:
-                g = outside_blocked(grid, w)
-                d = ex.replan(g, info, (x, y, yaw), t, cov.seen)
-                next_replan = t + 1.0
+            if not drone.pp.points or drone.reached:
+                look_left -= bool(drone.pp.points)
+                if look_left:
+                    drone.go([(x, y)], yaw + math.pi / 2)
+        elif st == State.EXPLORE:
+            if drone.reached and ex.goal is not None:
+                if use_lidar or turning:
+                    ex.goal_reached()
+                    turning, next_replan = False, 0.0
+                else:
+                    turning = True
+                    drone.go([(x, y)], ex.goal.yaw)
+            if not turning and (t >= next_replan or known > 1.02 * known_at_plan):
+                next_replan, known_at_plan = t + 1.0, known
+                lead = drone.lead(g, info, p.guarded_radius)
+                d = ex.replan(g, info, (*lead[-1], yaw), t, cov.seen)
                 if d.done:
                     mission.handle(Trigger.EXPLORATION_DONE)
-                    path = []
+                    next_replan = 0.0
                     continue
                 if d.goal is not None and d.plan is not None and d.plan.success:
-                    path = list(d.plan.path)
-                    goal_yaw = d.goal.yaw
-                    start_cell['xy'] = path[0]
-                    pg_now = build_planning_grid(clear_unknown_around(g, info, (x, y), p.clear_radius),
-                                                 info, p.guarded_radius, p.safety_margin,
-                                                 p.wall_cost_range)
+                    drone.go(joined(lead, d.plan), d.goal.yaw if use_lidar else None)
+                elif drone.reached or not drone.pp.points:
+                    drone.go([(x, y)], yaw + math.pi / 4)      # nothing to go to: look around
                 # Return budget (Dijkstra from home, refreshed every 10 s, or at once when the
                 # drone is in a cell the last search did not reach).
-                r, c = world_to_cell(info, x, y)
-                if (t - home_costs_t > 10.0 or home_costs is None
+                if (home_costs is None or t - home_costs_t > 10.0
                         or not np.isfinite(home_costs[r, c])):
-                    hpg = build_planning_grid(clear_unknown_around(g, info, home, p.clear_radius),
-                                              info, p.guarded_radius, p.safety_margin,
-                                              p.wall_cost_range)
-                    home_costs, home_costs_t = dijkstra_costs(hpg, home, p.wall_cost_weight), t
+                    home_costs = dijkstra_costs(around(home, g, p.safety_margin), home,
+                                                p.wall_cost_weight)
+                    home_costs_t = t
                 hc = home_costs[r, c]
                 if not np.isfinite(hc):      # e.g. drone inside inflation: straight line x 2
                     hc = 2.0 * math.hypot(x - home[0], y - home[1])
-                if should_return(t, time_limit, hc, speed, 1.5, LANDING_TIME, 120.0):
+                if should_return(t, time_limit, hc, drone.p.max_speed, 1.5, LANDING_TIME, 120.0):
                     mission.handle(Trigger.BUDGET_LOW)
-                    path = []
+                    next_replan = 0.0
                     continue
-            if path:
-                if step_along(goal_yaw):
-                    ex.goal_reached()
-                    # turn to the viewpoint heading on arrival
-                    while goal_yaw is not None and abs(math.remainder(goal_yaw - yaw, 2 * math.pi)) > 0.05:
-                        turn_towards(goal_yaw)
-                        t += DT
-                        sense()
-            else:
-                turn_towards(yaw + 0.5)       # nothing planned: look around
-            t += DT
-            sense()
-            check_cell(pg_now)
         elif st == State.RETURN_HOME:
-            if math.hypot(x - home[0], y - home[1]) <= 0.15:
+            if math.hypot(x - home[0], y - home[1]) <= 0.15 and drone.reached:
                 mission.handle(Trigger.AT_HOME)
                 continue
-            if not path or t >= next_replan:
-                g = outside_blocked(grid, w)
-                gg = clear_unknown_around(g, info, (x, y), p.clear_radius)
-                gg = clear_unknown_around(gg, info, home, p.clear_radius)
-                pg_now = build_planning_grid(gg, info, p.guarded_radius, p.safety_margin,
-                                             p.wall_cost_range)
-                r = plan(pg_now, (x, y), home, wall_cost_weight=p.wall_cost_weight)
+            if t >= next_replan:
                 next_replan = t + 1.0
-                if not r.success:
-                    res.violations.append(f'no path home: {r.reason}')
-                    mission.handle(Trigger.ABORT)
-                    break
-                path = list(r.path) + [home]
-                start_cell['xy'] = path[0]
-            step_along(None)
-            t += DT
-            sense()
-            check_cell(pg_now)
-        elif st == State.LAND:
-            t += 5.0
-            mission.handle(Trigger.LANDED)
+                lead = drone.lead(g, info, p.guarded_radius)
+                gg = clear_unknown_around(g, info, home, p.clear_radius)
+                for margin in relaxed_margins(p.safety_margin):      # as explorer_node does
+                    back = plan(around((x, y), gg, margin), lead[-1], home,
+                                wall_cost_weight=p.wall_cost_weight)
+                    if back.success:
+                        break
+                if back.success:         # if not: try again on the next map, as explorer_node does
+                    drone.go(joined(lead, back) + [home], None)
+        res.path_length += drone.fly()
+        t += DT
+        r, c = world_to_cell(info, drone.x, drone.y)
+        clearance = float(w.clearance[r, c])
+        res.min_clearance = min(res.min_clearance, clearance)
+        res.close_time += DT * (clearance < p.guarded_radius + 0.05)
+        k = int(p.guarded_radius / info.resolution)       # own radius in cells: all of it known?
+        around_me = np.concatenate((g[r - k:r + k + 1, c], g[r, c - k:c + k + 1]))
+        blind = clearance > p.guarded_radius and (around_me < 0).any()
+        if clearance < p.guarded_radius - 0.03 or blind:
+            res.violations.append(f't={t:.0f}s at ({drone.x:.2f},{drone.y:.2f}): {clearance:.2f} m '
+                                  f'from a wall' + (', next to unknown space' if blind else ''))
         if record:
-            res.track.append((x, y))
+            res.track.append((drone.x, drone.y))
 
+    x, y = drone.x, drone.y
     res.state = mission.state.value
     res.time = t
     res.home_error = math.hypot(x - home[0], y - home[1])
-    res.survivors_seen = len(seen_surv)
+    res.looks = looks
+    res.survivors_seen = sum(s > 0 for s in looks)
     seen = cov.seen
     seeable = w.seeable(p)
     for room in w.rooms:
@@ -387,20 +436,22 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--seeds', default='1-10')
     ap.add_argument('--lidar', default='true')
+    ap.add_argument('--smear', action='store_true', help='walls drawn too thick in places')
     ap.add_argument('--quiet', action='store_true')
     ap.add_argument('--plot', help='PNG of the last seed: map, coverage and track')
     args = ap.parse_args()
     lidar = args.lidar.lower() == 'true'
+    params, control, time_limit = flight_settings()
     results = []
     for seed in parse_seeds(args.seeds):
-        r = run(seed, lidar, record=bool(args.plot))
+        r = run(seed, lidar, params, control, time_limit, record=bool(args.plot), smear=args.smear)
         results.append(r)
         if not args.quiet or not r.ok:
             print(f'seed {seed:3d} lidar={lidar!s:5} {r.state:5} {"OK  " if r.ok else "FAIL"} '
                   f'time {r.time:6.0f} s  path {r.path_length:6.1f} m  rooms {r.rooms_seen}/{r.rooms} '
                   f'survivors {r.survivors_seen}/{r.survivors}  coverage {100 * r.coverage:5.1f}%  '
                   f'(raw min {100 * min(r.room_raw):.0f}%)  '
-                  f'home {r.home_error:.2f} m  min clear {r.min_clearance:.2f} m  '
+                  f'home {r.home_error:.2f} m  min clear {r.min_clearance:.2f} m  close {r.close_time:.0f} s  '
                   f'({r.wall_time:.0f} s wall)' + (f'  {r.violations[:2]}' if r.violations else ''),
                   flush=True)
     ok = sum(r.ok for r in results)

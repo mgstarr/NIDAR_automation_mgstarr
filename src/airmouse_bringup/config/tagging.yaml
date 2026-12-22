@@ -1,0 +1,38 @@
+# Survivor tagging (airmouse_tagging): detections + depth + own position -> tag on the map.
+# Every other tuning value is the tagging team's default (external/NIDAR-Tagging, config.py).
+survivor_tagger_node:
+  ros__parameters:
+    # Reference grid. The official origin is not published yet, so cell (0,0) is the corner
+    # (xmin, ymin) of the arena; i grows along +x (away from the entry), j along +y (left).
+    # Launch files set the bounds from the maze; /survivor_tagging/set_grid_registration
+    # changes the grid at run time.
+    arena_bounds: [-0.6, 13.8, -7.2, 7.2]    # m, [xmin, xmax, ymin, ymax]
+    cell_size: 1.0               # m (rulebook)
+    # The map as a whole is slightly turned (up to 1 degree). true = lay the grid along the walls
+    # on the map (walls.py); false = trust the map's own direction.
+    align_to_walls: true
+    # Camera (D435i)
+    depth_min: 0.3               # m
+    depth_max: 3.0               # m
+    depth_noise: 0.0075          # error of a depth reading = 0.0075 * distance^2 (D435i at 424x240)
+    body_depth_offset: 0.15      # m from the visible front of a person to the middle of the body
+    # Depth points on a wall of our own map do not belong to a person: not the wall behind, not a wall
+    # in front that hides half of the person, not a pattern on a wall that the detector takes for one
+    # (then the detection is ignored). false = off
+    ignore_walls: true
+    # How sure is sure
+    sighting_sigma: 0.2          # m, how far off a single sighting can be (a person cut off by the edge
+                                 # of the picture). Library default 0.05 trusts near, cut-off sightings
+                                 # far too much: tags 12 cm off on average instead of 7 cm (three
+                                 # recorded flights)
+    position_sigma: 0.08         # m, usual error of our own position once the grid lies along the walls
+    min_sightings: 5             # pictures of a survivor before the tag counts (turns green). Nine flights
+                                 # replayed with 3: no survivor more, but 3 false tags (ends of painted walls
+                                 # not on the map yet)
+    candidate_timeout: 60.0      # s; something seen fewer times is forgotten after this
+    confirm_probability: 0.9     # the library calls a tag 'confirmed' when its cell is this certain
+    # Final list: every tag, each with its most likely cell. Alternatives: confirmed_only, expected_value.
+    final_policy: confirmed_plus_provisional_top1
+    # Every mission gets a dated folder in here with the final map picture and list; relative to where
+    # the launch was started ('' = off).
+    result_dir: results

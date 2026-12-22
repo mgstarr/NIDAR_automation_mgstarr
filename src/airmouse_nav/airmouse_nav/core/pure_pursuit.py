@@ -28,6 +28,13 @@ How it works:
   - Corners sharper than CORNER_ANGLE: the look-ahead point stops at the corner until the drone
     is within CORNER_SWITCH of it, so the drone does not cut the corner;
       goal limit: v <= sqrt(2 BRAKE_FRACTION max_accel d_goal).
+  - New path in mid-flight (the explorer changed its goal): it can start with a sharp turn. A drone
+    too fast for that turn first brakes straight ahead, where the old path was safe, down to v_c.
+    Turning at once swung it across floor no path was planned over, up to 0.4 m beside the path.
+  - Response: the drone follows a speed command late (Gazebo: response_delay 0.16 s, then a lag
+    of response_lag 0.45 s; without a correction it overshoots by 0.1-0.3 m at every change of
+    direction). So the command leads: planned speed + response_lag x planned acceleration, and
+    the path is followed from where the drone will be after response_delay. 0 = off.
   - Altitude: vz = altitude_gain x (z_target - z), limited to max_vertical_speed. z_target is
     the path's z interpolated at the look-ahead point (the final z near the end). While the
     altitude error is above CLIMB_FIRST_ERROR the drone does not move sideways, so take-off
@@ -83,6 +90,8 @@ class PursuitParams:
     altitude_gain: float = 1.0
     max_vertical_speed: float = 0.3
     max_yaw_accel: float = 0.5
+    response_delay: float = 0.0
+    response_lag: float = 0.0
 
 
 class Pose(NamedTuple):
@@ -133,7 +142,7 @@ class PurePursuit:
         self.goal_yaw: float | None = None
         self.progress = 0.0                 # arc length of the closest point
         self.reached = False
-        self.vel = (0.0, 0.0)               # last horizontal command (map frame)
+        self.vel = (0.0, 0.0)               # planned horizontal velocity (map frame)
         self.yaw_rate = 0.0                 # last yaw-rate command
         self.hold: tuple[float, float, float] | None = None   # hover point after a goal
         self.hold_yaw: float | None = None
@@ -224,6 +233,16 @@ class PurePursuit:
                 best_s, best_d = s, d
         return best_s, best_d
 
+    def _corner_speed(self, turn: float) -> float:
+        """Speed v_c at which a turn of this angle [rad] can be taken (see module doc)."""
+        return math.sqrt(2.0 * self.p.max_accel * CORNER_ERROR) / max(1e-9, 2.0 * math.sin(turn / 2.0))
+
+    def _brake_before_turn(self, want: tuple[float, float]) -> tuple[float, float]:
+        """`want`, or straight braking while the drone is too fast to turn to it (see "New path")."""
+        turn = abs(wrap_angle(math.atan2(want[1], want[0]) - math.atan2(self.vel[1], self.vel[0])))
+        v, v_c = math.hypot(*self.vel), self._corner_speed(turn)
+        return want if v <= 1.1 * v_c else (self.vel[0] * v_c / v, self.vel[1] * v_c / v)
+
     def _corner_speed_limit(self, s: float) -> float:
         """Highest speed from which every corner ahead can still be taken (see module doc)."""
         p = self.p
@@ -238,7 +257,7 @@ class PurePursuit:
             turn = self.turns[i]
             if turn < 1e-3:
                 continue
-            v_c = math.sqrt(2.0 * p.max_accel * CORNER_ERROR) / (2.0 * math.sin(turn / 2.0))
+            v_c = self._corner_speed(turn)
             d_brake = max(0.0, d - CORNER_SWITCH)
             limit = min(limit, math.sqrt(v_c ** 2 + 2.0 * BRAKE_FRACTION * p.max_accel * d_brake))
         return limit
@@ -265,17 +284,23 @@ class PurePursuit:
             vx, vy = vx * HOLD_MAX_SPEED / v, vy * HOLD_MAX_SPEED / v
         return vx, vy
 
+    def _accelerate(self, want: tuple[float, float], dt: float) -> tuple[float, float]:
+        """Move the planned velocity toward `want` by at most max_accel x dt; return the command
+        that makes the drone follow it (see "Response" in the module doc)."""
+        dx, dy = want[0] - self.vel[0], want[1] - self.vel[1]
+        dv, max_dv = math.hypot(dx, dy), self.p.max_accel * dt
+        if dv > max_dv > 0:
+            dx, dy = dx * max_dv / dv, dy * max_dv / dv
+        self.vel = (self.vel[0] + dx, self.vel[1] + dy)
+        lead = self.p.response_lag / dt if dt > 0 else 0.0
+        return self.vel[0] + lead * dx, self.vel[1] + lead * dy
+
     def _hold_command(self, pose: Pose, hold: tuple[float, float, float],
                       dt: float) -> tuple[float, float, float]:
         """Hover at `hold`: horizontal hold (acceleration-limited) and altitude P-control."""
-        want = self._hold_xy(pose, hold[0], hold[1])
-        ax, ay = want[0] - self.vel[0], want[1] - self.vel[1]
-        dv, max_dv = math.hypot(ax, ay), self.p.max_accel * dt
-        if dv > max_dv > 0:
-            ax, ay = ax * max_dv / dv, ay * max_dv / dv
-        self.vel = (self.vel[0] + ax, self.vel[1] + ay)
+        vx, vy = self._accelerate(self._hold_xy(pose, hold[0], hold[1]), dt)
         vz = _clamp(self.p.altitude_gain * (hold[2] - pose.z), self.p.max_vertical_speed)
-        return self.vel[0], self.vel[1], vz
+        return vx, vy, vz
 
     def _slew_yaw(self, want: float, dt: float) -> float:
         """Change the yaw-rate command by at most max_yaw_accel x dt (see module doc)."""
@@ -289,6 +314,8 @@ class PurePursuit:
         p = self.p
         if self.hold_yaw is None:
             self.hold_yaw = pose.yaw
+        pose = pose._replace(x=pose.x + p.response_delay * self.vel[0],
+                             y=pose.y + p.response_delay * self.vel[1])
         if not self.points or self.reached:
             if self.hold is None:
                 self.vel = (0.0, 0.0)
@@ -340,14 +367,8 @@ class PurePursuit:
             v = min(p.max_speed, self._corner_speed_limit(self.progress),
                     math.sqrt(2.0 * BRAKE_FRACTION * p.max_accel * d_goal_xy))
             v = max(v, MIN_SPEED) if d_goal_xy > p.goal_tolerance_xy / 2 else min(v, d_goal_xy)
-            want = (v * dx / dist, v * dy / dist)
-        # Acceleration limit on the velocity vector.
-        ax, ay = want[0] - self.vel[0], want[1] - self.vel[1]
-        dv = math.hypot(ax, ay)
-        max_dv = p.max_accel * dt
-        if dv > max_dv > 0:
-            ax, ay = ax * max_dv / dv, ay * max_dv / dv
-        self.vel = (self.vel[0] + ax, self.vel[1] + ay)
+            want = self._brake_before_turn((v * dx / dist, v * dy / dist))
+        vx, vy = self._accelerate(want, dt)
 
         # Yaw.
         if (self.goal_yaw is not None and total - self.progress <= p.lookahead_max):
@@ -363,8 +384,8 @@ class PurePursuit:
                                       math.sqrt(2.0 * p.max_yaw_accel * abs(err))), err)
         yaw_rate = self._slew_yaw(want_rate, dt)
 
-        return Command(vx=self.vel[0], vy=self.vel[1], vz=vz, yaw_rate=yaw_rate,
-                       reached=False, cross_track=cross, active=True)
+        return Command(vx=vx, vy=vy, vz=vz, yaw_rate=yaw_rate, reached=False, cross_track=cross,
+                       active=True)
 
 
 def is_stale(now: float, pose_time: float | None, path_time: float | None,

@@ -13,6 +13,11 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch_ros.actions import Node
 
 
+# RTAB-Map's programs print several lines per camera frame, which buried the survivor messages in
+# the terminal. Their text goes to their own files in ~/.ros/log/ (a crash is still reported).
+QUIET = 'own_log'
+
+
 def launch_setup(context: LaunchContext) -> list:
     """Build the actions once the launch arguments are known."""
     arg = lambda name: context.launch_configurations[name]  # noqa: E731
@@ -43,11 +48,11 @@ def launch_setup(context: LaunchContext) -> list:
         if use_lidar:
             nodes.append(Node(
                 package='rtabmap_odom', executable='icp_odometry', name='icp_odometry',
-                output='screen', parameters=[config, sim_time],
+                output=QUIET, parameters=[config, sim_time],
                 remappings=[('scan', '/scan'), ('odom', '/rtabmap/odom')]))
         nodes.append(Node(
             package='rtabmap_odom', executable='rgbd_odometry', name='rgbd_odometry',
-            output='screen', parameters=[config, sim_time],
+            output=QUIET, parameters=[config, sim_time],
             remappings=camera + [('odom', '/rtabmap/vis_odom' if use_lidar else '/rtabmap/odom')]))
         nodes.append(Node(
             package='airmouse_nav', executable='range_to_z_node', name='range_to_z_node',
@@ -57,17 +62,20 @@ def launch_setup(context: LaunchContext) -> list:
             output='screen', parameters=[str(config_dir / 'ekf.yaml'), sim_time],
             remappings=[('odometry/filtered', '/odom')]))
         slam_params.update({
-            # No appearance-based loop closure: the maze repeats the same wall look, and one
-            # false "been here" match moved the map 4.5 m (Phase 6 trial). Revisits are
-            # confirmed by geometry only (LiDAR/depth proximity by space, below).
+            # Loop closure is OFF: the map frame never moves, so survivor tags stay where they
+            # were put. Nothing is lost by it: in the two full missions flown with it, the position
+            # was as far off with its corrections as without (0.123 / 0.126 m, 0.159 / 0.157 m).
+            #  - by appearance: the maze repeats the same wall look, and one false "been here"
+            #    match moved the map 4.5 m (Phase 6 trial);
+            #  - by geometry (RGBD/ProximityBySpace): set to true to switch it back on.
             'Kp/MaxFeatures': '-1',
+            'RGBD/ProximityBySpace': 'false',
             'RGBD/OptimizeMaxError': '1.0',         # reject links that bend the graph
             'Vis/MaxFeatures': '600',
             'Reg/Strategy': '1' if use_lidar else '0',          # refine links with ICP / visual
             # Do NOT refine consecutive links with ICP: matching flat 2D scans in 6 DoF shifted
             # the map frame (0.21 m RMS, 0.14 m in height). EKF odometry alone is ~0.02-0.06 m.
             'RGBD/NeighborLinkRefining': 'false',
-            'RGBD/ProximityBySpace': 'true',
             'RGBD/LinearUpdate': '0.05',
             'RGBD/AngularUpdate': '0.05',
             'Icp/VoxelSize': '0.05',
@@ -80,7 +88,7 @@ def launch_setup(context: LaunchContext) -> list:
         key, value = item.split('=', 1)
         slam_params[key.strip()] = value.strip()
     nodes.append(Node(
-        package='rtabmap_slam', executable='rtabmap', name='rtabmap', output='screen',
+        package='rtabmap_slam', executable='rtabmap', name='rtabmap', output=QUIET,
         arguments=['--delete_db_on_start'],
         parameters=[config, slam_params],
         remappings=camera + [('scan', '/scan'), ('odom', odom_topic), ('map', '/map')]))

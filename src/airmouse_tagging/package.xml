@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>airmouse_tagging</name>
+  <version>0.1.0</version>
+  <description>Survivor tagging: puts each detected survivor on the 2D map and in its 1 m grid cell.
+  ROS 2 node around the tagging team's library (external/NIDAR-Tagging).</description>
+  <maintainer email="noreply@example.com">AirMouse team</maintainer>
+  <license>Proprietary</license>
+  <depend>survivor_tagging_msgs</depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>vision_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <test_depend>python3-pytest</test_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>

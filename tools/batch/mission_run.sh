@@ -2,7 +2,8 @@
 # One headless Gazebo mission: mission_run.sh <seed> <lidar> [texture] [rtf] [timeout_s]
 # Env: GT=true|false (use_ground_truth, default true), CALL_SRV/CALL_AFTER (service test),
 #      DROP_TOPIC/DROP_AFTER (kill a sensor topic's bridge mid-flight: localization-loss test).
-# Logs: /tmp/mission_<seed>_<lidar>.log (state changes, clearance), bag /tmp/mission_bag_<seed>_<lidar>
+# Logs: /tmp/mission_<seed>_<lidar>.log (state changes, clearance), bag /tmp/mission_bag_<seed>_<lidar>,
+#       result picture and survivor list in results/<date_time>/
 SEED=${1:-1}; LIDAR=${2:-true}; TEX=${3:-plain}; RTF=${4:-1.0}; TMO=${5:-2400}
 source /opt/ros/jazzy/setup.bash; source /ws/install/setup.bash; cd /ws
 export PYTHONUNBUFFERED=1 RCUTILS_LOGGING_BUFFERED_STREAM=0
@@ -18,7 +19,12 @@ python3 tools/pose_error.py >> $LOG 2>&1 &
 PE=$!
 python3 tools/clearance.py --layout src/airmouse_description/worlds/generated/seed_${SEED}_${TEX} >> $LOG 2>&1 &
 CL=$!
-ros2 service call /mission/start std_srvs/srv/Trigger >> $LOG 2>&1
+# On a busy computer the answer can get lost: the mission starts, but the caller waits for ever.
+# Ask again ("cannot start in ..." means it is already running), for at most 2 minutes.
+for _ in $(seq 12); do
+  timeout 10 ros2 service call /mission/start std_srvs/srv/Trigger 2>&1 | tee -a $LOG \
+    | grep -q -e 'success=True' -e 'cannot start in' && break
+done
 T0=$(date +%s)
 # Optional localization-loss test: DROP_AFTER=<wall seconds> stops the sensor-odometry node
 # (icp_odometry / rgbd_odometry), as if its sensor topic had dropped out.
@@ -29,17 +35,9 @@ fi
 # Optional mid-mission service test: CALL_SRV=abort|return_home CALL_AFTER=<wall seconds>
 if [ -n "$CALL_SRV" ]; then
   ( sleep ${CALL_AFTER:-120}; echo "$(( $(date +%s) - T0 ))s CALL /mission/$CALL_SRV" >> $LOG;
-    ros2 service call /mission/$CALL_SRV std_srvs/srv/Trigger | grep -a response -A1 >> $LOG ) &
+    timeout 30 ros2 service call /mission/$CALL_SRV std_srvs/srv/Trigger | grep -a response -A1 >> $LOG ) &
 fi
-LAST=""
-while true; do
-  S=$(timeout 5 ros2 topic echo --once /mission/state --field data 2>/dev/null | head -1)
-  [ -n "$S" ] && [ "$S" != "$LAST" ] && { echo "$(( $(date +%s) - T0 ))s STATE $S" >> $LOG; LAST=$S; }
-  [ "$S" = "DONE" ] && break
-  if [ "$S" = "ABORT" ]; then sleep 25; break; fi
-  [ $(( $(date +%s) - T0 )) -gt $TMO ] && { echo "TIMEOUT" >> $LOG; break; }
-  sleep 5
-done
+python3 tools/mission_watch.py --timeout $TMO >> $LOG
 sleep 3
 # Map accuracy against the maze's ground-truth layout (Phase 2 scorer).
 mkdir -p /tmp/maps
@@ -53,5 +51,5 @@ grep -a -E "mission:|exploration complete|return budget|no path home|geofence|lo
 cp /tmp/mission_launch.log /tmp/mission_launch_${SEED}_${LIDAR}.log
 bash tools/batch/kill_sim.sh >/dev/null 2>&1
 ros2 bag reindex /tmp/mission_bag_${SEED}_${LIDAR} -s mcap > /dev/null 2>&1
-python3 tools/mission_report.py --bag /tmp/mission_bag_${SEED}_${LIDAR} --seed $SEED 2>/dev/null | grep '^seed' >> $LOG
+python3 tools/mission_report.py --bag /tmp/mission_bag_${SEED}_${LIDAR} --seed $SEED --tags "$(ls -t results/*/survivors.json | head -1)" 2>/dev/null | grep -E '^(seed|TAGS)' >> $LOG
 echo "DONE seed $SEED lidar $LIDAR" >> $LOG

@@ -7,11 +7,13 @@ Public API (explorer_node, grid_sim):
     d = ex.replan(grid, info, pose_xyyaw, now, seen)     # -> Decision
         d.goal: Viewpoint | None     (x, y, yaw, gain m^2, cost m, score)
         d.plan: PlanResult | None    A* path to the goal (Phase 3 library)
-        d.done: True when no frontier/view cluster is left, or when the remaining clusters
-                have had no reachable viewpoint for stuck_timeout (then d.goal is None)
+        d.done: True when no frontier/view cluster is left, or when for stuck_timeout no
+                reachable viewpoint would have shown min_gain of new area (d.goal is None)
         d.map_clusters, d.view_clusters: frontier clusters (for RViz)
     ex.goal_reached()                                    # drop the current goal
     costs = dijkstra_costs(pg, xy, wall_cost_weight)     # travel cost (m) to every cell
+    lead = way_ahead(path, xy, length, grid, info, radius)   # what is still flown of the current path
+    path = joined(lead, d.plan)                          # ... and the new plan from there on
 
 How a replan works:
   1. Planning grid from the map (unknown cells within `clear_radius` of the drone count as free).
@@ -28,8 +30,11 @@ How a replan works:
   5. Commitment: the current goal is kept (re-scored) unless it was reached, became invalid
      (blocked, unreachable or no gain left) or a new candidate beats its score by
      goal_switch_margin (fraction of |score|).
+     A view must gain at least min_gain: smaller leftovers cannot hide a person and are not
+     worth a detour. If no big view (TIGHT_GAIN) is reachable with the full safety margin, places
+     behind a passage that is too tight for it are considered too, with a smaller margin.
      A reached viewpoint is remembered; candidates within VISITED_RADIUS and VISITED_ANGLE of
-     it are never taken again. Cells nearer than camera_min_range give no gain.
+     it are never taken again. Cells nearer than coverage_min_range give no gain.
   6. Stuck: if the travel cost to the goal has not dropped by PROGRESS_STEP within
      stuck_timeout, the goal is blacklisted (no candidates within BLACKLIST_RADIUS) and dropped.
   7. A* plans the path to the chosen goal only.
@@ -47,7 +52,7 @@ from scipy.sparse.csgraph import dijkstra
 from airmouse_nav.core.astar import PlanResult, plan
 from airmouse_nav.core.coverage import ray_cells
 from airmouse_nav.core.frontier import Cluster, cluster_cells, free_mask, frontier_mask
-from airmouse_nav.core.grid_utils import (GridInfo, PlanningGrid, build_planning_grid,
+from airmouse_nav.core.grid_utils import (OCCUPIED_THRESHOLD, GridInfo, PlanningGrid, build_planning_grid,
                                           cell_to_world, clear_unknown_around, in_bounds,
                                           world_to_cell)
 
@@ -60,6 +65,11 @@ PROGRESS_STEP = 0.1       # m of travel cost that counts as progress (stuck rule
 BLACKLIST_RADIUS = 0.3    # m around a blacklisted goal where no candidate is taken
 VISITED_RADIUS = 0.3      # m: a candidate this close to a visited viewpoint ...
 VISITED_ANGLE = math.radians(30.0)   # ... with a heading this close is not taken again
+BRAKE_TIME = 0.55         # s a moving drone flies on before it can turn: its delay (0.16 s) and braking
+                          # (0.6 m/s at 1 m/s^2); the time for planning comes on top (see way_ahead)
+MIN_STRETCH = 0.10        # m: points of a path closer together than this only make the drone brake
+TIGHT_GAIN = 0.75         # m^2 of new area that is worth a passage too tight for the full safety
+                          # margin (a whole unseen 1 m cell shows 0.95 m^2 or more from the next one)
 
 
 @dataclass(frozen=True)
@@ -69,6 +79,7 @@ class ExplorerParams:
     camera_hfov: float = math.radians(87.0)
     coverage_range: float = 2.5
     min_cluster_size: int = 6
+    min_gain: float = 0.0                     # m^2 of new area a view must show
     gain_weight: float = 1.0
     goal_switch_margin: float = 0.2
     stuck_timeout: float = 10.0
@@ -80,7 +91,7 @@ class ExplorerParams:
     wall_cost_weight: float = 2.0
     wall_cost_range: float = 0.5
     clear_radius: float = 0.5                 # unknown within this of the drone counts as free
-    camera_min_range: float = 0.3             # m: cells nearer than this are not seen (no gain)
+    coverage_min_range: float = 0.3           # m: cells nearer than this do not count as seen
 
 
 @dataclass
@@ -158,14 +169,64 @@ def dijkstra_costs(pg: PlanningGrid, xy: tuple[float, float],
     return dist.reshape(rows, cols)
 
 
+def way_ahead(path, xy: tuple[float, float], length: float, grid: np.ndarray, info: GridInfo,
+              radius: float) -> list[tuple[float, float]]:
+    """What a moving drone will still fly of its current path, whatever is planned now: from xy to where
+    it can turn. A new path starts with these points and is planned from the last one. Starting it at
+    xy instead made the drone overshoot the first turn by up to 0.4 m, over floor nobody had checked.
+
+    Args:
+        path: points (x, y, ...) of the current path; may be empty.
+        xy: the drone's position [m].
+        length: how far it still flies before it can turn [m]: speed x (BRAKE_TIME + planning time).
+        grid, info: the map; the stretch must still be clear on it.
+        radius: the drone's own radius [m].
+
+    Returns:
+        [xy, ..., turning point]; only [xy] if the drone hovers, is off its path or must not go on.
+    """
+    here, left = (float(xy[0]), float(xy[1])), length
+    if len(path) < 2 or left < MIN_STRETCH:
+        return [here]
+    pts = np.array([p[:2] for p in path], float)
+    step = np.diff(pts, axis=0)
+    t = np.clip(((here - pts[:-1]) * step).sum(axis=1) / np.maximum((step ** 2).sum(axis=1), 1e-12), 0.0, 1.0)
+    foot = pts[:-1] + t[:, None] * step                         # closest point of each part of the path
+    off = np.hypot(*(foot - here).T)
+    k = int(off.argmin())
+    if off[k] > radius:
+        return [here]
+    lead, at = [here], foot[k]
+    for corner in pts[k + 1:]:
+        d = float(np.hypot(*(corner - at)))
+        end = corner if d <= left else at + (corner - at) * left / d
+        if math.dist(lead[-1], end) >= MIN_STRETCH:
+            lead.append((float(end[0]), float(end[1])))
+        left, at = left - d, corner
+        if left <= 0:
+            break
+    n = int(math.ceil(radius / info.resolution))
+    for a, b in zip(lead, lead[1:]):                            # still clear on the newest map?
+        for s in np.arange(0.0, 1.0, info.resolution / math.dist(a, b)).tolist() + [1.0]:
+            r, c = world_to_cell(info, a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]))
+            rows, cols = np.nonzero(grid[max(0, r - n):r + n + 1, max(0, c - n):c + n + 1] >= OCCUPIED_THRESHOLD)
+            if (np.hypot(rows - min(r, n), cols - min(c, n)) * info.resolution < radius).any():
+                return [here]
+    return lead
+
+
+def joined(lead: list[tuple[float, float]], new: PlanResult) -> list[tuple[float, float]]:
+    """The path to fly: `lead` (see way_ahead), then the plan that starts at its last point. A plan
+    begins in the middle of the cell its start is in; that point is left out."""
+    return lead + list(new.path if new.start_snapped else new.path[1:])
+
+
 def view_gain(grid: np.ndarray, info: GridInfo, target: np.ndarray, x: float, y: float,
               yaw: float, p: ExplorerParams) -> float:
     """m^2 of target cells visible from (x, y, yaw)."""
-    rows, cols = ray_cells(grid, info, x, y, yaw, p.camera_hfov, p.coverage_range)
-    d2 = ((info.origin_x + (cols + 0.5) * info.resolution - x) ** 2
-          + (info.origin_y + (rows + 0.5) * info.resolution - y) ** 2)
-    far = d2 >= p.camera_min_range ** 2
-    return float(target[rows[far], cols[far]].sum()) * info.resolution ** 2
+    rows, cols = ray_cells(grid, info, x, y, yaw, p.camera_hfov, p.coverage_range,
+                           min_range=p.coverage_min_range)
+    return float(target[rows, cols].sum()) * info.resolution ** 2
 
 
 def cluster_anchors(cluster: Cluster) -> list[tuple[int, int]]:
@@ -185,7 +246,7 @@ def sample_candidates(cluster: Cluster, info: GridInfo, pg: PlanningGrid, costs:
 
     For each anchor (cluster_anchors), the pool is every safe, reachable cell with a clear
     line of sight to it within coverage_range (rays cast from the anchor, stopped by walls;
-    visibility is symmetric) and at least camera_min_range away. From the pool, the cell
+    visibility is symmetric) and at least coverage_min_range away. From the pool, the cell
     nearest the anchor is taken in each direction sector (sample_directions) and distance band
     (sample_radii, then out to coverage_range). Without `grid` (no line-of-sight test) every
     reachable cell in range is in the pool.
@@ -209,19 +270,16 @@ def sample_candidates(cluster: Cluster, info: GridInfo, pg: PlanningGrid, costs:
         dx = (cols - ac) * info.resolution
         dy = (rows - ar) * info.resolution
         dist = np.hypot(dx, dy)
-        use = (dist >= p.camera_min_range) & (dist <= p.coverage_range)
+        use = (dist >= p.coverage_min_range) & (dist <= p.coverage_range)
         rows, cols, dist, dx, dy = rows[use], cols[use], dist[use], dx[use], dy[use]
         if rows.size == 0:
             continue
         sector = ((np.arctan2(dy, dx) + math.pi) / (2 * math.pi) * p.sample_directions).astype(int)
         sector = np.minimum(sector, p.sample_directions - 1)
-        bands = np.digitize(dist, edges)
-        taken = set()
-        for k in np.lexsort((cols, rows, dist)):
-            key = (int(sector[k]), int(bands[k]))
-            if key in taken:
-                continue
-            taken.add(key)
+        key = sector * (len(edges) + 1) + np.digitize(dist, edges)
+        near_first = np.lexsort((cols, rows, dist))
+        _, first = np.unique(key[near_first], return_index=True)
+        for k in near_first[np.sort(first)]:            # the nearest cell of each sector and band
             x, y = cell_to_world(info, int(rows[k]), int(cols[k]))
             out.append(Viewpoint(x, y, math.atan2(ay - y, ax - x),
                                  cost=float(costs[rows[k], cols[k]])))
@@ -239,7 +297,7 @@ class ExplorationPlanner:
         self.last_progress = 0.0
         self.no_view_since: float | None = None   # clusters exist but no viewpoint reachable
         self.visited: list[tuple[float, float, float]] = []   # viewpoints already taken
-        self.margin_used = params.safety_margin               # margin of the last replan
+        self.margin_used = params.safety_margin               # margin the current goal needs
 
     def goal_reached(self) -> None:
         """The current goal's view has been taken: remember it (never re-pick the same
@@ -269,32 +327,34 @@ class ExplorationPlanner:
         g = clear_unknown_around(grid, info, (x, y), p.clear_radius)
         free = free_mask(g)
         target = (g < 0) | (free & ~seen)
-        min_gain = p.min_cluster_size * info.resolution ** 2
+        min_gain = max(p.min_gain, p.min_cluster_size * info.resolution ** 2)
         map_cl = cluster_cells(frontier_mask(g), info, p.min_cluster_size)
         view_cl = cluster_cells(free & ~seen, info, p.min_cluster_size)
 
-        # Safety margin: the full value first. If no viewpoint at all is reachable (on a SLAM
-        # map, smeared walls can close a 1 m corridor), step it down to half and then to zero
-        # (the guarded radius alone) rather than giving up.
-        for margin in relaxed_margins(p.safety_margin):
-            pg = build_planning_grid(g, info, p.guarded_radius, margin, p.wall_cost_range)
-            costs = dijkstra_costs(pg, (x, y), p.wall_cost_weight)
-            cands = []
-            for cl in map_cl + view_cl:
-                cands += sample_candidates(cl, info, pg, costs, p, g)
-            if cands:
-                break
-        self.margin_used = margin
-        for v in cands:      # cost first (cheap); gain (a ray cast) only when it can matter
-            v.cost += p.turn_cost * abs(math.remainder(v.yaw - yaw, 2 * math.pi))
-        cands.sort(key=lambda v: (v.cost, v.x, v.y))
-        # No view can gain more than the camera's whole field of view.
+        # A view cannot gain more than the camera's whole field of view, nor more than all the
+        # target cells in the square around it (looked up in a summed-area table).
         max_gain = 0.5 * p.camera_hfov * p.coverage_range ** 2
+        table = np.pad(target, ((1, 0), (1, 0))).cumsum(axis=0, dtype=np.int32).cumsum(axis=1)
+        reach = int(math.ceil(p.coverage_range / info.resolution)) + 1
 
-        def best_allowed() -> Viewpoint | None:
-            """Best-scoring allowed candidate. Candidates are tried in order of rising cost
-            and the search stops once even a full-view gain could not beat the best so far
-            (same result as scoring every candidate)."""
+        def most(v: Viewpoint) -> float:
+            """Upper limit of the gain of a candidate [m^2]."""
+            r, c = world_to_cell(info, v.x, v.y)
+            r0, r1 = max(0, r - reach), min(info.rows, r + reach + 1)
+            c0, c1 = max(0, c - reach), min(info.cols, c + reach + 1)
+            cells = table[r1, c1] - table[r0, c1] - table[r1, c0] + table[r0, c0]
+            return min(max_gain, float(cells) * info.resolution ** 2)
+
+        def candidates(pg: PlanningGrid, costs: np.ndarray) -> list[Viewpoint]:
+            """Views of all clusters, nearest first; gains (ray casts) are left for best_view."""
+            cands = [v for cl in map_cl + view_cl for v in sample_candidates(cl, info, pg, costs, p, g)]
+            for v in cands:
+                v.cost += p.turn_cost * abs(math.remainder(v.yaw - yaw, 2 * math.pi))
+            return sorted(cands, key=lambda v: (v.cost, v.x, v.y))
+
+        def best_view(cands: list[Viewpoint], costs: np.ndarray, least: float) -> Viewpoint | None:
+            """Best-scoring allowed view with a gain of `least` or more. The search stops once even
+            a full-view gain could not beat the best so far (same result as scoring every candidate)."""
             top = None
             for v in cands:
                 if top is not None and p.gain_weight * max_gain - v.cost < top.score:
@@ -303,24 +363,42 @@ class ExplorationPlanner:
                         math.hypot(v.x - bx, v.y - by) < BLACKLIST_RADIUS
                         for bx, by in self.blacklist):
                     continue
-                if v.score == 0.0 and v.gain == 0.0:
-                    self._score(v, g, info, target, costs, yaw)
-                if v.gain >= min_gain and (top is None or v.score > top.score):
+                limit = most(v)
+                if limit < least or (top is not None and p.gain_weight * limit - v.cost <= top.score):
+                    continue
+                self._score(v, g, info, target, costs, yaw)
+                if v.gain >= least and (top is None or v.score > top.score):
                     top = v
             return top
 
-        best = best_allowed()
+        # Safety margin: the full value first. On a SLAM map smeared walls can close a 1 m corridor at
+        # that margin. So when it leaves no big view (TIGHT_GAIN), half of it is tried, then none (the
+        # guarded radius alone). Leftovers do not count here: they once hid that a sixth of the maze
+        # was behind a tight passage. A goal keeps the margin it was chosen with until it is reached, so
+        # a passage that opens and closes on the map does not send the drone back and forth.
+        best, best_way, keep = None, None, False
+        for margin in relaxed_margins(p.safety_margin):
+            if self.goal is not None and margin > self.margin_used:
+                continue
+            pg = build_planning_grid(g, info, p.guarded_radius, margin, p.wall_cost_range)
+            costs = dijkstra_costs(pg, (x, y), p.wall_cost_weight)
+            if self.goal is not None:
+                r, c = world_to_cell(info, self.goal.x, self.goal.y)
+                if in_bounds(info, r, c) and np.isfinite(costs[r, c]):
+                    self._score(self.goal, g, info, target, costs, yaw)
+                    keep = self.goal.gain >= min_gain
+            cands, least = candidates(pg, costs), min_gain if margin == p.safety_margin else TIGHT_GAIN
+            view = best_view(cands, costs, least)
+            if view is not None and (best is None or view.score > best.score):
+                best, best_way = view, (margin, pg)
+            if keep or (view is not None and (view.gain >= TIGHT_GAIN
+                                              or best_view(cands, costs, TIGHT_GAIN) is not None)):
+                break
 
         # Commitment and stuck rule for the current goal.
         reason = ''
         if self.goal is not None:
-            r, c = world_to_cell(info, self.goal.x, self.goal.y)
-            valid = (in_bounds(info, r, c) and not pg.blocked[r, c]
-                     and np.isfinite(costs[r, c]))
-            if valid:
-                self._score(self.goal, g, info, target, costs, yaw)
-                valid = self.goal.gain >= min_gain
-            if not valid:
+            if not keep:
                 self.goal, reason = None, 'goal invalid'
             else:
                 if self.goal.cost < self.best_cost - PROGRESS_STEP:
@@ -328,11 +406,12 @@ class ExplorationPlanner:
                 elif now - self.last_progress > p.stuck_timeout:
                     self.blacklist.append((self.goal.x, self.goal.y))
                     self.goal, reason = None, 'stuck: goal blacklisted'
-                    best = best_allowed()
+                    best, best_way = best_view(cands, costs, least), (margin, pg)
             if self.goal is not None and best is not None and (
                     best.score > self.goal.score + p.goal_switch_margin * abs(self.goal.score)):
                 self.goal, reason = None, 'better goal'
         if self.goal is None:
+            self.margin_used = p.safety_margin
             if best is None:
                 # Done only when nothing is left to see, or when what is left has been
                 # unreachable for stuck_timeout (the map may just be momentarily blocked
@@ -343,13 +422,14 @@ class ExplorationPlanner:
                     self.no_view_since = now
                 if now - self.no_view_since > p.stuck_timeout:
                     return Decision(None, None, True, map_cl, view_cl,
-                                    f'{len(map_cl) + len(view_cl)} clusters left, none reachable')
+                                    f'{len(map_cl) + len(view_cl)} clusters left, none reachable '
+                                    f'with {min_gain:.2f} m2 to see')
                 return Decision(None, None, False, map_cl, view_cl,
                                 reason or 'no reachable viewpoint (waiting)')
-            self.goal = best
+            self.goal, (margin, pg) = best, best_way
             self.best_cost, self.last_progress = best.cost, now
 
-        self.no_view_since = None
+        self.no_view_since, self.margin_used = None, margin
         result = plan(pg, (x, y), (self.goal.x, self.goal.y), wall_cost_weight=p.wall_cost_weight)
         if not result.success:
             self.blacklist.append((self.goal.x, self.goal.y))

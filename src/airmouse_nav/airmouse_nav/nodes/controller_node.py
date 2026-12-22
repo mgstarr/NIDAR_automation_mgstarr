@@ -18,6 +18,7 @@ import math
 import rclpy
 from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Path
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.time import Time
 from std_msgs.msg import String
@@ -60,7 +61,9 @@ class ControllerNode(Node):
             yaw_gain=d('yaw_gain', 1.5).value,
             altitude_gain=d('altitude_gain', 1.0).value,
             max_vertical_speed=d('max_vertical_speed', 0.3).value,
-            max_yaw_accel=d('max_yaw_accel', 0.5).value)
+            max_yaw_accel=d('max_yaw_accel', 0.5).value,
+            response_delay=d('response_delay', 0.0).value,
+            response_lag=d('response_lag', 0.0).value)
         self.pose_timeout = d('pose_timeout', 0.3).value
         self.path_timeout = d('path_timeout', 2.0).value
         rate = d('control_rate', 30.0).value
@@ -157,7 +160,7 @@ def main(args: list[str] | None = None) -> None:
     node = ControllerNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()

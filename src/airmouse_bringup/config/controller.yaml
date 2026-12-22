@@ -5,7 +5,7 @@
   ros__parameters:
     flight_altitude: 1.2         # m, cruise height
     max_speed: 0.6               # m/s, horizontal speed limit
-    max_accel: 0.5               # m/s^2
+    max_accel: 1.0               # m/s^2 (was 0.5; needed for the 20-minute mission, 2026-12-21)
     max_yaw_rate: 0.8            # rad/s
     lookahead_min: 0.3           # m
     lookahead_max: 0.8           # m
@@ -18,5 +18,10 @@
     yaw_gain: 1.5                # 1/s, heading P-gain
     altitude_gain: 1.0           # 1/s, altitude P-gain
     max_vertical_speed: 0.3      # m/s, climb / descent limit
-    max_yaw_accel: 0.5           # rad/s^2, yaw-rate slew limit (Gazebo drops the drone on
+    max_yaw_accel: 1.0           # rad/s^2, yaw-rate slew limit (Gazebo drops the drone on
                                  # sudden yaw reversals; ramps up to 1.0 measured safe)
+    # How late the drone follows a speed command; the controller sends its commands that much
+    # ahead. Measured in Gazebo (fitted to a recorded flight). Measure again on the real drone;
+    # 0 = no correction.
+    response_delay: 0.16         # s before the speed starts to change
+    response_lag: 0.45           # s time constant of the change

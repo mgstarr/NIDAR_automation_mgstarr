@@ -16,7 +16,8 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchContext, LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
+                            OpaqueFunction)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 
@@ -50,7 +51,10 @@ def static_tf_nodes(model: ET.Element) -> list[Node]:
               for l in model.findall('link')
               if l.get('name') != 'base_link' and not l.get('name').startswith('rotor_')]
     frames = [('base_link', name, pose) for name, pose in frames]
-    frames.append(('camera_link', 'camera_optical_frame', [0.0, 0.0, 0.0, *OPTICAL_RPY]))
+    tilt = float(model.find("link[@name='camera_link']/sensor[@name='rgbd']").findtext(
+        'pose', '0 0 0 0 0 0').split()[4])          # camera looks down by this angle [rad]
+    frames.append(('camera_link', 'camera_optical_frame',
+                   [0.0, 0.0, 0.0, OPTICAL_RPY[0] - tilt, *OPTICAL_RPY[1:]]))
     for parent, child, (x, y, z, roll, pitch, yaw) in frames:
         nodes.append(Node(
             package='tf2_ros', executable='static_transform_publisher', name=f'tf_{child}',
@@ -73,12 +77,11 @@ def launch_setup(context: LaunchContext) -> list:
 
     # Physics runs at 250 steps/s in real time; real_time_factor scales that (e.g. 2 = twice as fast).
     rate = 250.0 * float(arg('real_time_factor'))
-    gz_flags = f"-r -z {rate:g}" + ('' if arg('gui').lower() == 'true' else ' -s')
     actions = [
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(
                 Path(get_package_share_directory('ros_gz_sim')) / 'launch' / 'gz_sim.launch.py')),
-            launch_arguments={'gz_args': f'{gz_flags} {world}', 'on_exit_shutdown': 'true'}.items()),
+            launch_arguments={'gz_args': f'-s -r -z {rate:g} {world}', 'on_exit_shutdown': 'true'}.items()),
         Node(package='ros_gz_sim', executable='create', output='screen',
              arguments=['-world', 'maze', '-name', 'airmouse', '-string', sdf_xml,
                         '-x', '0', '-y', '0', '-z', '0.1']),
@@ -93,6 +96,11 @@ def launch_setup(context: LaunchContext) -> list:
              parameters=[sim_time]),
         *static_tf_nodes(model),
     ]
+    if arg('gui').lower() == 'true':
+        # The window is a program of its own: started together with the simulator, the two wait for each
+        # other for 10 s, fail on a busy PC, and closing the window would end the flight.
+        actions.append(ExecuteProcess(name='gazebo_window', cmd=[
+            'gz', 'sim', '-g', '--gui-config', str(bringup / 'config' / 'gazebo_window.config')]))
     if use_gt:
         actions.append(Node(
             package='ros_gz_bridge', executable='parameter_bridge', name='gz_ground_truth_tf',

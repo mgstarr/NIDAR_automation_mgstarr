@@ -11,16 +11,16 @@ Public API (explorer_node, grid_sim):
 
 Grid convention as in grid_utils: int8 (rows, cols), row 0 = lowest y, -1 unknown,
 values >= 50 occupied, others free. "Next to" = 4-neighbour (up, down, left, right).
-Clustering is an 8-connected breadth-first search; clusters come out in a fixed order (by
-their first cell in row-major order), so results are deterministic.
+Clusters are 8-connected and come out in a fixed order (by their first cell in row-major order),
+with their cells in row-major order, so results are deterministic.
 """
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
+from scipy import ndimage
 
 from airmouse_nav.core.grid_utils import OCCUPIED_THRESHOLD, GridInfo, cell_to_world
 
@@ -52,36 +52,27 @@ def frontier_mask(grid: np.ndarray) -> np.ndarray:
 
 
 def cluster_cells(mask: np.ndarray, info: GridInfo, min_size: int = 6) -> list[Cluster]:
-    """Group True cells into 8-connected clusters (BFS); drop clusters below `min_size` cells."""
-    seen = np.zeros_like(mask, dtype=bool)
-    rows, cols = mask.shape
+    """Group True cells into 8-connected clusters; drop clusters below `min_size` cells."""
+    labels, n = ndimage.label(mask, structure=np.ones((3, 3), int))
+    if n == 0:
+        return []
+    where = np.flatnonzero(labels)                              # row-major
+    label = labels.ravel()[where]
+    where = where[np.argsort(label, kind='stable')]
+    ends = np.cumsum(np.bincount(label)[1:])
     clusters = []
-    for r0, c0 in np.argwhere(mask):
-        if seen[r0, c0]:
+    for members in np.split(where, ends[:-1]):
+        if members.size < min_size:
             continue
-        seen[r0, c0] = True
-        queue = deque([(int(r0), int(c0))])
-        members = []
-        while queue:
-            r, c = queue.popleft()
-            members.append((r, c))
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    nr, nc = r + dr, c + dc
-                    if 0 <= nr < rows and 0 <= nc < cols and mask[nr, nc] and not seen[nr, nc]:
-                        seen[nr, nc] = True
-                        queue.append((nr, nc))
-        if len(members) < min_size:
-            continue
-        cells = np.array(members, dtype=int)
-        cx = info.origin_x + (cells[:, 1].mean() + 0.5) * info.resolution
-        cy = info.origin_y + (cells[:, 0].mean() + 0.5) * info.resolution
-        centres = np.column_stack([info.origin_x + (cells[:, 1] + 0.5) * info.resolution,
-                                   info.origin_y + (cells[:, 0] + 0.5) * info.resolution])
-        k = int(np.argmin(np.hypot(centres[:, 0] - cx, centres[:, 1] - cy)))
-        clusters.append(Cluster(cells=cells, size=len(members), centroid=(float(cx), float(cy)),
+        cells = np.column_stack(np.divmod(members, info.cols))
+        centre = cells.mean(axis=0)
+        k = int(np.argmin(((cells - centre) ** 2).sum(axis=1)))
+        clusters.append(Cluster(cells=cells, size=int(members.size),
+                                centroid=(info.origin_x + float(centre[1] + 0.5) * info.resolution,
+                                          info.origin_y + float(centre[0] + 0.5) * info.resolution),
                                 anchor=(int(cells[k, 0]), int(cells[k, 1]))))
-    return clusters
+    # Same order as a row-major scan meets them.
+    return sorted(clusters, key=lambda c: (int(c.cells[0, 0]), int(c.cells[0, 1])))
 
 
 def map_frontiers(grid: np.ndarray, info: GridInfo, min_size: int = 6) -> list[Cluster]:

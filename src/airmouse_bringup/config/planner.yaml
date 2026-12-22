@@ -4,6 +4,7 @@
 /**:
   ros__parameters:
     guarded_radius: 0.30     # m, drone radius including prop guards
-    safety_margin: 0.10      # m, extra clearance added to the inflation
+    safety_margin: 0.10      # m, extra clearance added to the inflation (halved, then dropped, only
+                             # where a big unseen area or the way home lies behind a tight passage)
     wall_cost_weight: 2.0    # how strongly paths prefer corridor centres
     wall_cost_range: 0.5     # m from a wall where the wall cost reaches 0 (Phase 3, owner approved)

@@ -62,6 +62,19 @@ def test_coverage_marks_seen_free_cells_only() -> None:
     assert sum(c.size for c in cov.view_frontiers(g)) == before - new
 
 
+def test_too_near_does_not_count_as_seen() -> None:
+    """Floor next to the drone is in the picture but not checked: a person there is not recognised."""
+    g, info = room()
+    cov = Coverage(info)
+    cov.update(g, 0.5, 2.5, 0.0, HFOV, 2.5, 1.0)
+    rows, cols = np.nonzero(cov.seen)
+    d = np.hypot((cols + 0.5) * RES - 0.5, (rows + 0.5) * RES - 2.5)
+    assert 1.0 <= d.min() < 1.1 and d.max() > 1.4
+    assert not cov.seen[world_to_cell(info, 1.0, 2.5)]
+    cov.update(g, 0.1, 1.5, math.radians(48), HFOV, 2.5, 1.0)    # the same place from 1.3 m away
+    assert cov.seen[world_to_cell(info, 1.0, 2.5)]
+
+
 def test_match_keeps_overlap() -> None:
     """When the map grows, seen cells keep their map-frame position."""
     info = GridInfo(RES, 0.0, 0.0, 40, 40)
