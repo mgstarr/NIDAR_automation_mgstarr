@@ -3,7 +3,7 @@
 explorer_node:
   ros__parameters:
     replan_period: 1.0               # s
-    camera_hfov: 87.0                # degrees
+    camera_hfov: 90.0                # degrees (D455 colour view, spec tables 2026-12-25)
     coverage_range: 2.5              # m, how far the camera counts as "seeing"
     coverage_min_range: 0.7          # m; floor nearer than this does not count as seen: the detector
                                      # recognises a person in 0-4 % of the pictures taken from closer,
@@ -22,6 +22,8 @@ explorer_node:
     odometry_timeout: 1.0            # s without valid sensor odometry -> hover (owner, 2026-12-12)
     max_position_std: 0.5            # m of EKF position uncertainty -> hover (owner, 2026-12-12)
     landing_time: 15.0               # s, used in the return budget (Phase 5, owner approved)
+    battery_capacity_wh: 216.0       # Wh, 4S3P Li-ion 15,000 mAh (spec tables 2026-12-25)
+    battery_land_fraction: 0.20      # home and landed before the battery is down to 20% (spec tables)
     large_map_change: 0.02           # replan early when known cells change by > 2%
     # [xmin, xmax, ymin, ymax]; in simulation the launch files override it from the maze.
     arena_bounds: [-0.6, 13.8, -7.2, 7.2]

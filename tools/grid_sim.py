@@ -57,7 +57,7 @@ _spec.loader.exec_module(gm)
 CONFIG = REPO / 'src' / 'airmouse_bringup' / 'config'
 MARGIN = 1.0              # m of open floor simulated around the arena (outside the entry)
 SURVIVOR_RADIUS = 0.20
-CAMERA_MIN_RANGE = 0.3    # m, depth camera
+CAMERA_MIN_RANGE = 0.4    # m, depth camera (D455, spec tables 2026-12-25)
 SENSOR_RANGE = 3.0        # depth / LiDAR range used for mapping (Grid/RangeMax)
 DT = 0.2                  # s per simulation step (sensing, mission logic)
 CONTROL_STEPS = 6         # controller steps per simulation step (30 Hz)

@@ -1,6 +1,7 @@
 """Explorer node: runs the mission (core/mission.py) and exploration (core/viewpoint.py).
 
-Subscribes: /map, /nav/controller_state, TF map -> base_link, optional /battery (logged only).
+Subscribes: /map, /nav/controller_state, TF map -> base_link, optional /battery (the return
+            budget also counts the battery: home with battery_land_fraction left).
 Publishes:  /nav/path (to the controller; republished at least every replan_period),
             /nav/goal (chosen viewpoint), /nav/frontiers (MarkerArray: map frontiers orange,
             view frontiers cyan), /nav/coverage (OccupancyGrid: 0 = seen, 100 = free but unseen,
@@ -47,6 +48,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
 from airmouse_nav.core.astar import plan
+from airmouse_nav.core.battery import battery_time_left
 from airmouse_nav.core.coverage import Coverage
 from airmouse_nav.core.grid_utils import (GridInfo, build_planning_grid, cell_to_world,
                                           clear_unknown_around, grid_from_occupancy,
@@ -83,6 +85,11 @@ class ExplorerNode(Node):
         self.loc_timeout = d('localization_lost_timeout', 3.0)
         self.bounds = list(d('arena_bounds', [-0.6, 13.8, -7.2, 7.2]))
         self.landing_time = d('landing_time', 15.0)
+        self.capacity_wh = d('battery_capacity_wh', 216.0)
+        self.land_fraction = d('battery_land_fraction', 0.20)
+        self.battery_left_s: float | None = None    # flight time until land_fraction (None: no battery)
+        self.battery_energy = [0.0, 0.0]            # J and s with the motors on, for the mean power
+        self.battery_last: float | None = None
         self.large_change = d('large_map_change', 0.02)
         self.use_lidar = d('use_lidar', True)
         # Phase 6 localization health (only checked when the stack runs on its own odometry).
@@ -226,8 +233,16 @@ class ExplorerNode(Node):
         return False
 
     def on_battery(self, msg) -> None:
-        """Battery input reserved for later (PLAN.md); only logged."""
-        self.get_logger().info(f'battery {msg.percentage:.0%}', throttle_duration_sec=60.0)
+        """Battery state: flight time left until battery_land_fraction, at the mean power so far."""
+        t, power = self.now(), abs(msg.voltage * msg.current)
+        if self.battery_last is not None and power > 1.0 and 0.0 < t - self.battery_last < 5.0:
+            self.battery_energy[0] += power * (t - self.battery_last)
+            self.battery_energy[1] += t - self.battery_last
+        self.battery_last = t
+        mean = self.battery_energy[0] / self.battery_energy[1] if self.battery_energy[1] > 10.0 else 0.0
+        self.battery_left_s = battery_time_left(msg.percentage, self.land_fraction, self.capacity_wh, mean)
+        left = '' if self.battery_left_s is None else f', {self.battery_left_s / 60:.1f} min to {self.land_fraction:.0%}'
+        self.get_logger().info(f'battery {msg.percentage:.0%}{left}', throttle_duration_sec=60.0)
 
     @staticmethod
     def grid_info(msg: OccupancyGrid) -> GridInfo:
@@ -522,7 +537,11 @@ class ExplorerNode(Node):
         hc = self.home_costs[r, c]
         if not np.isfinite(hc):
             hc = 2.0 * math.hypot(x - self.home[0], y - self.home[1])
-        return should_return(self.now() - self.t_start, self.time_limit, hc, self.max_speed,
+        elapsed = self.now() - self.t_start
+        limit = self.time_limit
+        if self.battery_left_s is not None:
+            limit = min(limit, elapsed + self.battery_left_s)
+        return should_return(elapsed, limit, hc, self.max_speed,
                              self.safety_factor, self.landing_time, self.reserve)
 
     def return_step(self, x, y, z, yaw, reached) -> None:

@@ -259,13 +259,9 @@ Visualization Manager:
       Enabled: true
       Name: Survivor tags
       Namespaces:
-        cell: true
         grid: true
         grid_numbers: true
         headline: true
-        label: true
-        pin: true
-        pin_head: true
       Topic:
         Depth: 10
         Durability Policy: Volatile

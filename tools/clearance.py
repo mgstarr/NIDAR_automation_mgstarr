@@ -3,7 +3,7 @@
 
 Clearance = horizontal distance from the drone's centre to the nearest wall surface (wall cells
 of the ground-truth layout.pgm, as exact squares) or survivor (disc, radius 0.20 m, from
-layout.json). Wall contact if clearance < guarded_radius (0.30 m).
+layout.json). Wall contact if clearance < guarded_radius (0.35 m).
 
 Usage (sim running with use_ground_truth:=true):
     python3 tools/clearance.py --layout src/airmouse_description/worlds/generated/seed_3_plain \
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from map_io import load  # noqa: E402
 
 SURVIVOR_RADIUS = 0.20
-GUARDED_RADIUS = 0.30
+GUARDED_RADIUS = 0.35   # planner.yaml guarded_radius
 
 
 class Clearance:

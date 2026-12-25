@@ -4,7 +4,7 @@
 Run with the stack up (any mode). Exit code 0 = all good.
     python3 tools/check_contract.py [--use-lidar true] [--timeout 20]
 Topics checked (docs/PLAN.md > Topics): camera colour/depth images and camera_info, /camera/imu,
-/scan (only with LiDAR), /range/down, /range/up, /odom (own odometry; skipped with
+/scan (only with LiDAR), /range/down, /odom (own odometry; skipped with
 --ground-truth), /map, /mission/state, /nav/cmd_vel_raw, /cmd_vel.
 """
 
@@ -37,7 +37,6 @@ def main() -> int:
         '/camera/depth/camera_info': 'sensor_msgs/msg/CameraInfo',
         '/camera/imu': 'sensor_msgs/msg/Imu',
         '/range/down': 'sensor_msgs/msg/Range',
-        '/range/up': 'sensor_msgs/msg/Range',
         '/map': 'nav_msgs/msg/OccupancyGrid',
         '/mission/state': 'std_msgs/msg/String',
         '/nav/cmd_vel_raw': 'geometry_msgs/msg/TwistStamped',

@@ -27,6 +27,7 @@ setup(
             'goal_planner_node = airmouse_nav.nodes.goal_planner_node:main',
             'sim_bridge_node = airmouse_nav.bridges.sim_bridge_node:main',
             'range_to_z_node = airmouse_nav.bridges.range_to_z_node:main',
+            'battery_sim_node = airmouse_nav.bridges.battery_sim_node:main',
         ],
     },
 )

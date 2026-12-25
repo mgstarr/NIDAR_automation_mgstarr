@@ -3,7 +3,7 @@
 # into every node that plans (goal_planner_node, explorer_node), hence the "/**" wildcard.
 /**:
   ros__parameters:
-    guarded_radius: 0.30     # m, drone radius including prop guards
+    guarded_radius: 0.35     # m, drone radius including prop guards (spec tables 2026-12-25: 0.70 m across)
     safety_margin: 0.10      # m, extra clearance added to the inflation (halved, then dropped, only
                              # where a big unseen area or the way home lies behind a tight passage)
     wall_cost_weight: 2.0    # how strongly paths prefer corridor centres

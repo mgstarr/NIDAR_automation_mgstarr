@@ -65,7 +65,7 @@ def is_ros_import(module_name: str) -> bool:
 def test_core_modules_exist() -> None:
     """All planned core modules are present."""
     assert set(CORE_MODULES) == {
-        'grid_utils', 'astar', 'frontier', 'coverage', 'viewpoint', 'mission', 'pure_pursuit',
+        'grid_utils', 'astar', 'frontier', 'coverage', 'viewpoint', 'mission', 'pure_pursuit', 'battery',
     }
 
 

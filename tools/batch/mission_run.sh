@@ -1,6 +1,7 @@
 #!/bin/bash
 # One headless Gazebo mission: mission_run.sh <seed> <lidar> [texture] [rtf] [timeout_s]
-# Env: GT=true|false (use_ground_truth, default true), CALL_SRV/CALL_AFTER (service test),
+# Env: GT=true|false (use_ground_truth, default true), GUI=true (Gazebo and RViz on screen),
+#      CALL_SRV/CALL_AFTER (service test),
 #      DROP_TOPIC/DROP_AFTER (kill a sensor topic's bridge mid-flight: localization-loss test).
 # Logs: /tmp/mission_<seed>_<lidar>.log (state changes, clearance), bag /tmp/mission_bag_<seed>_<lidar>,
 #       result picture and survivor list in results/<date_time>/
@@ -10,7 +11,7 @@ export PYTHONUNBUFFERED=1 RCUTILS_LOGGING_BUFFERED_STREAM=0
 LOG=/tmp/mission_${SEED}_${LIDAR}.log; : > $LOG
 bash tools/batch/kill_sim.sh >/dev/null 2>&1
 ros2 launch airmouse_bringup mission.launch.py seed:=$SEED use_lidar:=$LIDAR wall_texture:=$TEX \
-    use_ground_truth:=${GT:-true} gui:=false rviz:=false real_time_factor:=$RTF > /tmp/mission_launch.log 2>&1 &
+    use_ground_truth:=${GT:-true} gui:=${GUI:-false} rviz:=${GUI:-false} real_time_factor:=$RTF > /tmp/mission_launch.log 2>&1 &
 sleep 25
 rm -rf /tmp/mission_bag_${SEED}_${LIDAR}
 ros2 bag record -o /tmp/mission_bag_${SEED}_${LIDAR} /ground_truth/odom /mission/state /nav/path /detection/survivors > /dev/null 2>&1 &

@@ -89,6 +89,8 @@ def launch_setup(context: LaunchContext) -> list:
              parameters=[{'config_file': str(bringup / 'config' / 'bridge.yaml')}, sim_time]),
         Node(package='airmouse_nav', executable='sim_bridge_node', name='sim_bridge_node',
              parameters=[str(bringup / 'config' / 'sim_bridge.yaml'), sim_time]),
+        Node(package='airmouse_nav', executable='battery_sim_node', name='battery_sim_node',
+             parameters=[str(bringup / 'config' / 'battery.yaml'), sim_time]),
         Node(package='depth_image_proc', executable='point_cloud_xyz_node', name='depth_points',
              remappings=[('image_rect', '/camera/depth/image_rect_raw'),
                          ('camera_info', '/camera/depth/camera_info'),

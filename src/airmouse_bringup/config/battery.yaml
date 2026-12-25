@@ -1,0 +1,13 @@
+# Simulated battery (airmouse_nav battery_sim_node). Owner's spec tables, 2026-12-25:
+# 4S3P Li-ion, 15,000 mAh, 14.4 V, 216 Wh, 982 g; hover about 45 A (650 W), estimated for
+# 9 inch propellers. Land with 20% left (explorer.yaml battery_land_fraction).
+battery_sim_node:
+  ros__parameters:
+    capacity_wh: 216.0
+    cells: 4
+    mass: 3.0                # kg, take-off weight (model.sdf)
+    motor_constant: 8.44e-6  # N per (rad/s)^2 (model.sdf, ASSUMED until the motor is chosen)
+    hover_power: 650.0       # W from the battery at hover, avionics included (estimate)
+    avionics_power: 15.0     # W: Pixhawk 6C, Raspberry Pi 5, D455, RPLIDAR C1, TFmini-S (ASSUMED)
+    rotor_slowdown: 10.0     # model.sdf rotorVelocitySlowdownSim
+    airborne_height: 0.15    # m, base_link above the floor: energy counted only in the air (it rests at 0.09)

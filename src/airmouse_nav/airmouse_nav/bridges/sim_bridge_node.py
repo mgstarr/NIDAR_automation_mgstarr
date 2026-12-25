@@ -1,8 +1,10 @@
 """Simulation bridge node (sim only; the real drone uses fc_bridge instead).
 
 - /cmd_vel (TwistStamped, body frame) -> /airmouse/cmd_twist (Twist, plugin frame);
-- keeps the Gazebo velocity controller enabled (/airmouse/enable);
-- /range/down/scan and /range/up/scan (1-beam LaserScan) -> /range/down and /range/up (Range).
+- enables the Gazebo velocity controller (/airmouse/enable) from the first non-zero command on:
+  before that the rotors stand still, as on the real drone, which is disarmed on the floor (an
+  enabled controller spins them near hover there and the drone slides 0.15 m before take-off);
+- /range/down/scan (1-beam LaserScan) -> /range/down (Range). No ceiling sensor since 2026-12-25.
 """
 
 import rclpy
@@ -17,7 +19,7 @@ from airmouse_nav.bridges.sim_bridge import (VelocityCommand, beam_range, body_t
                                              yaw_from_quaternion)
 
 NODE_NAME = 'sim_bridge_node'
-RANGERS = ('down', 'up')
+RANGERS = ('down',)              # the spec has no ceiling sensor (2026-12-25)
 
 
 class SimBridgeNode(Node):
@@ -29,6 +31,7 @@ class SimBridgeNode(Node):
         self.range_fov = self.declare_parameter('range_field_of_view', 0.47).value
         enable_period = self.declare_parameter('enable_period', 1.0).value
         self.yaw = 0.0
+        self.armed = False
         self.twist_pub = self.create_publisher(Twist, '/airmouse/cmd_twist', 10)
         self.enable_pub = self.create_publisher(Bool, '/airmouse/enable', 10)
         self.create_subscription(TwistStamped, '/cmd_vel', self.on_cmd_vel, 10)
@@ -41,8 +44,8 @@ class SimBridgeNode(Node):
         self.create_timer(enable_period, self.publish_enable)
 
     def publish_enable(self) -> None:
-        """Re-send 'enable' periodically, so a late-starting Gazebo still gets it."""
-        self.enable_pub.publish(Bool(data=True))
+        """Re-send 'enable' periodically once armed, so a late-starting Gazebo still gets it."""
+        self.enable_pub.publish(Bool(data=self.armed))
 
     def on_odom(self, msg: Odometry) -> None:
         """Track the heading, needed only when the plugin expects world-frame velocity."""
@@ -52,6 +55,9 @@ class SimBridgeNode(Node):
     def on_cmd_vel(self, msg: TwistStamped) -> None:
         """Forward a body-frame command to the plugin."""
         t = msg.twist
+        if not self.armed and any(abs(v) > 1e-3 for v in (t.linear.x, t.linear.y, t.linear.z, t.angular.z)):
+            self.armed = True
+            self.publish_enable()
         cmd = body_to_plugin(VelocityCommand(t.linear.x, t.linear.y, t.linear.z, t.angular.z),
                              self.yaw, self.plugin_frame)
         out = Twist()

@@ -2,5 +2,5 @@
 sim_bridge_node:
   ros__parameters:
     plugin_frame: body            # measured in Phase 1: the plugin reads body-frame velocity
-    range_field_of_view: 0.47     # rad; VL53L1X 27 deg cone
+    range_field_of_view: 0.035    # rad; TFmini-S 2 deg cone (spec tables 2026-12-25)
     enable_period: 1.0            # s; how often the velocity controller is re-enabled
