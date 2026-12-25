@@ -23,6 +23,7 @@ NODES = {
     'controller_node': ['controller_node'],
     'safety_hook_node': ['safety_hook_node'],
     'survivor_detector_node': ['survivor_detector_node'],
+    'survivor_tagger_node': ['survivor_tagger_node'],
     'depth -> points (RViz only)': ['point_cloud_xyz'],
     'sim_bridge_node (sim only)': ['sim_bridge_node'],
     'gz sim (sim only)': ['gz sim'],

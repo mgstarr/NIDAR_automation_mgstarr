@@ -49,6 +49,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
+from airmouse_nav.core import fast
 from airmouse_nav.core.astar import PlanResult, plan
 from airmouse_nav.core.coverage import ray_cells
 from airmouse_nav.core.frontier import Cluster, cluster_cells, free_mask, frontier_mask
@@ -140,6 +141,8 @@ def dijkstra_costs(pg: PlanningGrid, xy: tuple[float, float],
     rows, cols = info.rows, info.cols
     ok = ~pg.blocked
     mult = 1.0 + wall_cost_weight * pg.wall_cost
+    if fast.HAVE_NUMBA:
+        return fast.travel(pg.blocked, mult, r, c, info.resolution)
     idx = np.arange(rows * cols).reshape(rows, cols)
     src, dst, w = [], [], []
     res = info.resolution
@@ -224,6 +227,11 @@ def joined(lead: list[tuple[float, float]], new: PlanResult) -> list[tuple[float
 def view_gain(grid: np.ndarray, info: GridInfo, target: np.ndarray, x: float, y: float,
               yaw: float, p: ExplorerParams) -> float:
     """m^2 of target cells visible from (x, y, yaw)."""
+    if fast.HAVE_NUMBA:
+        mask, r_min, c_min, size = fast.trace(grid, info, x, y, yaw, p.camera_hfov, p.coverage_range,
+                                              False, False, OCCUPIED_THRESHOLD)
+        return fast.gain_cells(mask, r_min, c_min, size, target, x, y, info.origin_x, info.origin_y,
+                               info.resolution, p.coverage_min_range) * info.resolution ** 2
     rows, cols = ray_cells(grid, info, x, y, yaw, p.camera_hfov, p.coverage_range,
                            min_range=p.coverage_min_range)
     return float(target[rows, cols].sum()) * info.resolution ** 2
@@ -255,6 +263,17 @@ def sample_candidates(cluster: Cluster, info: GridInfo, pg: PlanningGrid, costs:
     edges = sorted(p.sample_radii)
     for ar, ac in cluster_anchors(cluster):
         ax, ay = cell_to_world(info, ar, ac)
+        if grid is not None and fast.HAVE_NUMBA:
+            view = fast.trace(grid, info, ax, ay, 0.0, 2 * math.pi, p.coverage_range, False, True,
+                              OCCUPIED_THRESHOLD)
+            rows, cols, dist = fast.nearest_views(*view, pg.blocked, costs, ar, ac, info.resolution,
+                                                  p.coverage_min_range, p.coverage_range, np.array(edges),
+                                                  p.sample_directions)
+            for k in np.lexsort((cols, rows, dist)):
+                if rows[k] >= 0:
+                    x, y = cell_to_world(info, int(rows[k]), int(cols[k]))
+                    out.append(Viewpoint(x, y, math.atan2(ay - y, ax - x), cost=float(costs[rows[k], cols[k]])))
+            continue
         if grid is not None:
             rows, cols = ray_cells(grid, info, ax, ay, 0.0, 2 * math.pi, p.coverage_range,
                                    coarse=True)

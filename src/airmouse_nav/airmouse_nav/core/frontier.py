@@ -22,7 +22,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import ndimage
 
-from airmouse_nav.core.grid_utils import OCCUPIED_THRESHOLD, GridInfo, cell_to_world
+from airmouse_nav.core.grid_utils import OCCUPIED_THRESHOLD, GridInfo
 
 
 @dataclass(frozen=True)
@@ -78,8 +78,3 @@ def cluster_cells(mask: np.ndarray, info: GridInfo, min_size: int = 6) -> list[C
 def map_frontiers(grid: np.ndarray, info: GridInfo, min_size: int = 6) -> list[Cluster]:
     """Map frontier clusters of an occupancy grid."""
     return cluster_cells(frontier_mask(grid), info, min_size)
-
-
-def anchor_xy(info: GridInfo, cluster: Cluster) -> tuple[float, float]:
-    """Map-frame centre of the cluster's anchor cell."""
-    return cell_to_world(info, *cluster.anchor)

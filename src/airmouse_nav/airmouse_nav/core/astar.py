@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from airmouse_nav.core import fast
 from airmouse_nav.core.grid_utils import (PlanningGrid, cell_to_world, in_bounds,
                                           world_to_cell)
 
@@ -89,6 +90,9 @@ def _nearest_free(pg: PlanningGrid, row: int, col: int, max_dist: float) -> tupl
 def _search(blocked: np.ndarray, mult: np.ndarray, start: int, goal: int, cols: int,
             res: float) -> tuple[list[int], float, int]:
     """A* on a padded, flattened grid. Returns (cell indices start..goal, cost, expanded)."""
+    if fast.HAVE_NUMBA:
+        cells, cost, expanded = fast.search(blocked, mult, start, goal, cols, res)
+        return ([int(c) for c in cells[::-1]] if cost < math.inf else []), cost, expanded
     blk = blocked.tolist()
     mlt = mult.tolist()
     n = len(blk)

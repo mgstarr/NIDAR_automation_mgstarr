@@ -158,13 +158,14 @@ class SurvivorDetectorNode(Node):
         self.json_pub.publish(String(data=json.dumps(record)))
         self.frame_id += 1
 
-        annotated = draw_detections(frame, dets)
-        img = Image()
-        img.header = msg.header
-        img.height, img.width = annotated.shape[:2]
-        img.encoding, img.step = 'bgr8', annotated.shape[1] * 3
-        img.data = annotated.tobytes()
-        self.img_pub.publish(img)
+        if self.img_pub.get_subscription_count():       # nobody looks (RViz closed): do not draw it
+            annotated = draw_detections(frame, dets)
+            img = Image()
+            img.header = msg.header
+            img.height, img.width = annotated.shape[:2]
+            img.encoding, img.step = 'bgr8', annotated.shape[1] * 3
+            img.data = annotated.tobytes()
+            self.img_pub.publish(img)
         if found:
             best = max(found, key=lambda d: d['confidence'])
             rng = f", {best['range_m']:.1f} m away" if best['range_m'] is not None else ''
