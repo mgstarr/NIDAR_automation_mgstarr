@@ -6,7 +6,7 @@ import numpy as np
 
 from airmouse_nav.core.astar import plan
 from airmouse_nav.core.coverage import ray_cells
-from airmouse_nav.core.grid_utils import GridInfo, build_planning_grid, world_to_cell
+from airmouse_nav.core.grid_utils import GridInfo, build_planning_grid, wide_places, world_to_cell
 from airmouse_nav.core.viewpoint import (ExplorationPlanner, ExplorerParams, dijkstra_costs, joined,
                                          way_ahead)
 
@@ -201,3 +201,42 @@ def test_joined_path_starts_with_the_way_ahead() -> None:
     path = joined(lead, plan(pg, lead[-1], (1.62, 3.0)))
     assert path[:2] == lead and len(path) == 3 and math.dist(path[-1], (1.62, 3.0)) < 0.04
     assert joined([(1.0, 1.0)], plan(pg, (1.0, 1.0), (1.01, 1.01)))[0] == (1.0, 1.0)      # already there
+
+
+def room_and_corridor() -> tuple[np.ndarray, GridInfo]:
+    """A 2 m x 2 m room (x 0..2 m) with a 1 m corridor (x 2..5 m); all known, walls 2 cells thick."""
+    g = np.full((60, 120), 100, np.int8)
+    g[10:50, 5:45] = 0
+    g[20:40, 45:105] = 0
+    return g, GridInfo(RES, 0.0, 0.0, *g.shape)
+
+
+def test_wide_places_are_rooms() -> None:
+    """The room counts, the corridor does not; a person or smeared walls do not change that."""
+    g, info = room_and_corridor()
+    wide = wide_places(g, info, 1.3)
+    assert wide[12:48, 7:43].all() and not wide[20:40, 50:105].any()
+    person = g.copy()
+    person[26:34, 21:29] = 100                      # 0.4 m, in the middle of the room
+    assert wide_places(person, info, 1.3)[12:48, 7:20].all()
+    thick = g.copy()
+    thick[10:13, 5:45] = thick[47:50, 5:45] = 100   # walls 3 cells too thick on both sides
+    assert wide_places(thick, info, 1.3)[15:45, 7:43].all()
+
+
+def test_unknown_places_can_be_rooms() -> None:
+    """Unknown floor next to a corridor is not written off as a corridor."""
+    g, info = room_and_corridor()
+    g[:, 60:] = -1
+    assert wide_places(g, info, 1.3)[20:40, 65:].all()
+
+
+def test_rooms_only_leaves_corridors_unchecked() -> None:
+    """With the room seen and everything mapped, only room_min_width = 0 flies on into the corridor."""
+    g, info = room_and_corridor()
+    seen = np.zeros(g.shape, bool)
+    seen[:, :48] = True                             # up to a step into the corridor
+    all_floor = ExplorationPlanner(P).replan(g, info, (1.2, 1.5, 0.0), 0.0, seen)
+    rooms = ExplorationPlanner(ExplorerParams(room_min_width=1.3)).replan(g, info, (1.2, 1.5, 0.0), 0.0, seen)
+    assert all_floor.goal is not None and not all_floor.done
+    assert rooms.goal is None and rooms.done

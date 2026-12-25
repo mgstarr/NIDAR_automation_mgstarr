@@ -171,3 +171,20 @@ def clear_unknown_around(grid: np.ndarray, info: GridInfo, xy: tuple[float, floa
     out = grid.copy()
     out[near & (grid < 0)] = 0
     return out
+
+
+def wide_places(grid: np.ndarray, info: GridInfo, width: float) -> np.ndarray:
+    """Cells in places at least `width` metres wide in both directions (rooms, not corridors).
+
+    Unknown cells count as open. Things standing free (a person, not longer than 0.8 m) are ignored:
+    otherwise a person in the middle would turn a room into corridors."""
+    walls = grid >= OCCUPIED_THRESHOLD
+    labels, n = ndimage.label(walls, structure=np.ones((3, 3), int))
+    if n:
+        for k, box in enumerate(ndimage.find_objects(labels), 1):
+            if max(s.stop - s.start for s in box) * info.resolution <= 0.8:
+                walls[box] &= labels[box] != k
+    n = int(round(width / info.resolution))
+    # Square opening from two running minima / maxima in each direction (fast for any size).
+    fits = ndimage.minimum_filter(~walls, size=n, mode='constant', cval=False)
+    return ndimage.maximum_filter(fits, size=n + 4, origin=0 if n % 2 else -1, mode='constant', cval=False)
