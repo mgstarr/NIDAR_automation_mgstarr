@@ -22,6 +22,7 @@ import math
 
 import numpy as np
 
+from airmouse_nav.core import fast
 from airmouse_nav.core.frontier import Cluster, cluster_cells, free_mask
 from airmouse_nav.core.grid_utils import OCCUPIED_THRESHOLD, GridInfo
 
@@ -34,6 +35,10 @@ def ray_cells(grid: np.ndarray, info: GridInfo, x: float, y: float, yaw: float, 
     `coarse` halves the ray count and sample density (used to score many candidate poses).
     """
     res = info.resolution
+    if fast.HAVE_NUMBA:
+        mask, r_min, c_min, size = fast.trace(grid, info, x, y, yaw, hfov, max_range, stop_at_unknown,
+                                              coarse, OCCUPIED_THRESHOLD)
+        return _cells(mask, r_min, c_min, size, info, x, y, min_range)
     spacing = 2.0 if coarse else 1.0
     n_rays = max(3, int(math.ceil(hfov * max_range / (res * spacing))) + 1)
     angles = yaw + np.linspace(-hfov / 2, hfov / 2, n_rays)
@@ -71,6 +76,13 @@ def ray_cells(grid: np.ndarray, info: GridInfo, x: float, y: float, yaw: float, 
     # Unique cells via a mask (much faster than sorting the samples).
     mask = np.zeros(size * size, dtype=bool)
     mask[flat[keep]] = True
+    return _cells(mask, r_min, c_min, size, info, x, y, min_range)
+
+
+def _cells(mask: np.ndarray, r_min: int, c_min: int, size: int, info: GridInfo, x: float, y: float,
+           min_range: float) -> tuple[np.ndarray, np.ndarray]:
+    """(rows, cols) on the grid of a window mask, without those nearer than min_range."""
+    res = info.resolution
     cell = np.flatnonzero(mask)
     rows, cols = cell // size + r_min, cell % size + c_min
     if min_range > 0.0:
@@ -118,9 +130,3 @@ class Coverage:
     def view_frontiers(self, grid: np.ndarray, min_size: int = 6) -> list[Cluster]:
         """Clusters of free cells the camera has not seen yet."""
         return cluster_cells(self.unseen_free(grid), self.info, min_size)
-
-    def seen_fraction(self, grid: np.ndarray) -> float:
-        """Fraction of known free cells that were seen."""
-        free = free_mask(grid)
-        total = int(free.sum())
-        return 1.0 if total == 0 else float((self.seen & free).sum()) / total

@@ -20,5 +20,6 @@ Offline helper scripts that are not ROS nodes. Added phase by phase (see `docs/P
 | `batch/mission_run.sh`, `grid_sim_batch.sh`, `slam_trial.sh` | 5–6 | One headless mission with its scores; many quick simulator runs; SLAM tuning trials |
 | `check_contract.py` | 6 | Contract topics alive + TF chain complete |
 | `cpu_usage.py` | 6 | CPU and memory per stack node |
+| `pi_bench.py` | 7 | Is this computer fast enough? Times the planner and the detector without ROS; `--load 3` with busy cores, `--export` makes the NCNN model |
 | `pose_error.py` | 6 | Estimated pose vs ground truth (drift) |
 | `benchmark.py` | 7 | Headless Gazebo runs over many seeds and modes |

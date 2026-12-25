@@ -46,4 +46,4 @@ RUN echo "numpy<2" > /tmp/constraints.txt \
     && python3 -m pip install --break-system-packages --no-cache-dir -c /tmp/constraints.txt \
         --no-deps ultralytics ultralytics-thop \
     && python3 -m pip install --break-system-packages --no-cache-dir -c /tmp/constraints.txt \
-        tqdm psutil py-cpuinfo polars requests
+        tqdm psutil py-cpuinfo polars requests numba ncnn

@@ -65,7 +65,8 @@ LANDING_TIME = 15.0       # s (owner approved)
 ALTITUDE = 1.2            # m
 # How late the Gazebo drone follows its commands (fitted to a recorded flight, 2026-12-21):
 SPEED_DELAY, SPEED_LAG, TURN_LAG = 0.16, 0.45, 0.55     # s
-PLAN_TIME = 0.15          # s a replan takes in explorer_node, at least; here it costs no time
+PLAN_TIME = 0.15          # s a replan takes in explorer_node, at least; run(plan_time=...) flies with a
+                          # slower computer: the drone stays on its old path until the new one is there
 
 
 def flight_settings() -> tuple[ExplorerParams, PursuitParams, float]:
@@ -249,9 +250,10 @@ class Drone:
         self.on_the_way = deque([(0.0, 0.0)] * round(SPEED_DELAY * CONTROL_STEPS / DT))
         self.reached = False
 
-    def lead(self, grid: np.ndarray, info: GridInfo, radius: float) -> list[tuple[float, float]]:
+    def lead(self, grid: np.ndarray, info: GridInfo, radius: float,
+             plan_time: float = PLAN_TIME) -> list[tuple[float, float]]:
         """What is still flown of the current path (as explorer_node does)."""
-        length = math.hypot(self.vx, self.vy) * (BRAKE_TIME + PLAN_TIME)
+        length = math.hypot(self.vx, self.vy) * (BRAKE_TIME + plan_time)
         return way_ahead(self.pp.points, (self.x, self.y), length, grid, info, radius)
 
     def go(self, points: list[tuple[float, float]], yaw: float | None) -> None:
@@ -281,7 +283,8 @@ class Drone:
 
 def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
         control: PursuitParams | None = None, time_limit: float = 1800.0,
-        record: bool = False, stop_after: float = math.inf, smear: bool = False) -> SimResult:
+        record: bool = False, stop_after: float = math.inf, smear: bool = False,
+        plan_time: float = PLAN_TIME) -> SimResult:
     """Simulate one mission: a full one, or its first `stop_after` seconds (quick comparisons)."""
     t_wall = time.time()
     p = params or ExplorerParams()
@@ -301,6 +304,15 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
     look_left = 4                         # look-around: four 90-degree turns
     turning = False                       # no-LiDAR mode: turning to the view after arriving
     home_costs, home_costs_t = None, -math.inf
+    late = None                           # (time, path, heading): planned, but not handed over yet
+
+    def hand_over(points: list[tuple[float, float]], heading: float | None) -> None:
+        nonlocal late, next_replan
+        if plan_time <= DT:
+            drone.go(points, heading)
+        else:
+            late = (t + plan_time, points, heading)
+            next_replan = max(next_replan, t + plan_time + 1.0)
 
     def around(center: tuple[float, float], g: np.ndarray, margin: float):
         return build_planning_grid(clear_unknown_around(g, info, center, p.clear_radius), info,
@@ -309,6 +321,10 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
     mission.handle(Trigger.START)
     while t < min(stop_after, time_limit + 600) and mission.state != State.DONE:
         st, x, y, yaw = mission.state, drone.x, drone.y, drone.yaw
+        if late is not None and t >= late[0]:
+            drone.go(*late[1:])
+            late = None
+        busy = late is not None           # still planning: nothing else is decided
         if st in (State.TAKEOFF, State.LAND):
             t += 5.0                      # 1.2 m at 0.3 m/s (+ margin)
             mission.handle(Trigger.ALTITUDE_REACHED if st == State.TAKEOFF else Trigger.LANDED)
@@ -327,7 +343,7 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
                 look_left -= bool(drone.pp.points)
                 if look_left:
                     drone.go([(x, y)], yaw + math.pi / 2)
-        elif st == State.EXPLORE:
+        elif st == State.EXPLORE and not busy:
             if drone.reached and ex.goal is not None:
                 if use_lidar or turning:
                     ex.goal_reached()
@@ -337,14 +353,14 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
                     drone.go([(x, y)], ex.goal.yaw)
             if not turning and (t >= next_replan or known > 1.02 * known_at_plan):
                 next_replan, known_at_plan = t + 1.0, known
-                lead = drone.lead(g, info, p.guarded_radius)
+                lead = drone.lead(g, info, p.guarded_radius, plan_time)
                 d = ex.replan(g, info, (*lead[-1], yaw), t, cov.seen)
                 if d.done:
                     mission.handle(Trigger.EXPLORATION_DONE)
                     next_replan = 0.0
                     continue
                 if d.goal is not None and d.plan is not None and d.plan.success:
-                    drone.go(joined(lead, d.plan), d.goal.yaw if use_lidar else None)
+                    hand_over(joined(lead, d.plan), d.goal.yaw if use_lidar else None)
                 elif drone.reached or not drone.pp.points:
                     drone.go([(x, y)], yaw + math.pi / 4)      # nothing to go to: look around
                 # Return budget (Dijkstra from home, refreshed every 10 s, or at once when the
@@ -361,13 +377,13 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
                     mission.handle(Trigger.BUDGET_LOW)
                     next_replan = 0.0
                     continue
-        elif st == State.RETURN_HOME:
+        elif st == State.RETURN_HOME and not busy:
             if math.hypot(x - home[0], y - home[1]) <= 0.15 and drone.reached:
                 mission.handle(Trigger.AT_HOME)
                 continue
             if t >= next_replan:
                 next_replan = t + 1.0
-                lead = drone.lead(g, info, p.guarded_radius)
+                lead = drone.lead(g, info, p.guarded_radius, plan_time)
                 gg = clear_unknown_around(g, info, home, p.clear_radius)
                 for margin in relaxed_margins(p.safety_margin):      # as explorer_node does
                     back = plan(around((x, y), gg, margin), lead[-1], home,
@@ -375,7 +391,7 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
                     if back.success:
                         break
                 if back.success:         # if not: try again on the next map, as explorer_node does
-                    drone.go(joined(lead, back) + [home], None)
+                    hand_over(joined(lead, back) + [home], None)
         res.path_length += drone.fly()
         t += DT
         r, c = world_to_cell(info, drone.x, drone.y)
@@ -437,6 +453,7 @@ def main() -> int:
     ap.add_argument('--seeds', default='1-10')
     ap.add_argument('--lidar', default='true')
     ap.add_argument('--smear', action='store_true', help='walls drawn too thick in places')
+    ap.add_argument('--plan-time', type=float, default=PLAN_TIME, help='s a replan takes on board')
     ap.add_argument('--quiet', action='store_true')
     ap.add_argument('--plot', help='PNG of the last seed: map, coverage and track')
     args = ap.parse_args()
@@ -444,7 +461,8 @@ def main() -> int:
     params, control, time_limit = flight_settings()
     results = []
     for seed in parse_seeds(args.seeds):
-        r = run(seed, lidar, params, control, time_limit, record=bool(args.plot), smear=args.smear)
+        r = run(seed, lidar, params, control, time_limit, record=bool(args.plot), smear=args.smear,
+                plan_time=args.plan_time)
         results.append(r)
         if not args.quiet or not r.ok:
             print(f'seed {seed:3d} lidar={lidar!s:5} {r.state:5} {"OK  " if r.ok else "FAIL"} '

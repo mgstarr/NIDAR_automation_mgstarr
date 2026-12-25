@@ -87,11 +87,6 @@ class Mission:
             self.state = new
         return self.state
 
-    @property
-    def airborne_states(self) -> set[State]:
-        """States in which the drone is (or should be) flying."""
-        return {State.TAKEOFF, State.EXPLORE, State.RETURN_HOME, State.LAND, State.ABORT}
-
 
 def should_return(elapsed: float, time_limit: float, home_cost: float, speed: float,
                   safety_factor: float, landing_time: float, reserve: float) -> bool:

@@ -86,11 +86,11 @@ class SurvivorTaggerNode(Node):
         self.map_odom = None
         self.poses = deque(maxlen=POSE_MEMORY)         # own position in the map frame
         self.map: OccupancyGrid | None = None
+        self.walls_of = self.wall_cells = None         # the map the wall cells below belong to
         self.track: list[tuple[float, float]] = []     # flown positions, one every 0.1 m
         self.state, self.t_start, self.t_end = 'IDLE', None, None
         self.names: dict[int, str] = {}                # library id -> 'S1', 'S2', ...: tagged survivors
         self.known: dict[int, tuple] = {}              # library id -> cell: what the log said last
-        self.grid_version = None
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -175,9 +175,12 @@ class SurvivorTaggerNode(Node):
         """Walls on our own map, for person_only."""
         if not self.p['ignore_walls'] or self.map is None:
             return None
-        m = self.map.info
-        return (straight_walls(self.map.data, m.width, m.height, m.resolution), m.resolution,
-                (m.origin.position.x, m.origin.position.y))
+        if self.walls_of is not self.map:              # once per map, not once per detection
+            m = self.map.info
+            self.walls_of = self.map
+            self.wall_cells = (straight_walls(self.map.data, m.width, m.height, m.resolution), m.resolution,
+                               (m.origin.position.x, m.origin.position.y))
+        return self.wall_cells
 
     def on_odom(self, msg: Odometry) -> None:
         """Own position: /odom moved into the map frame."""

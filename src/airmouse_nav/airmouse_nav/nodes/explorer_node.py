@@ -47,6 +47,7 @@ from std_srvs.srv import Trigger as TriggerSrv
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
+from airmouse_nav.core import fast
 from airmouse_nav.core.astar import plan
 from airmouse_nav.core.battery import battery_time_left
 from airmouse_nav.core.coverage import Coverage
@@ -170,10 +171,12 @@ class ExplorerNode(Node):
         self.create_service(TriggerSrv, '/mission/start', self.srv_start)
         self.create_service(TriggerSrv, '/mission/abort', self.srv_abort)
         self.create_service(TriggerSrv, '/mission/return_home', self.srv_return)
+        fast.warm_up()
         self.create_timer(TICK, self.tick)
         self.create_timer(1.0, self.publish_slow)
         self.publish_state()
-        self.get_logger().info(f'ready (use_lidar={self.use_lidar}); call /mission/start')
+        self.get_logger().info(f'ready (use_lidar={self.use_lidar}, compiled planner {fast.HAVE_NUMBA}); '
+                               f'call /mission/start')
 
     def now(self) -> float:
         """ROS time in seconds (sim time in simulation: mission timing follows the sim)."""
@@ -353,7 +356,7 @@ class ExplorerNode(Node):
     def publish_slow(self) -> None:
         """1 Hz: state, coverage grid."""
         self.publish_state()
-        if self.coverage is None or self.map_msg is None:
+        if self.coverage is None or self.map_msg is None or not self.cov_pub.get_subscription_count():
             return
         m = self.map_msg
         grid = grid_from_occupancy(m.data, m.info.width, m.info.height)
@@ -371,6 +374,8 @@ class ExplorerNode(Node):
 
     def publish_frontiers(self, decision) -> None:
         """MarkerArray: map frontiers (orange) and view frontiers (cyan) as cube lists."""
+        if not self.front_pub.get_subscription_count():
+            return                             # nobody looks (RViz closed)
         info = self.grid_info(self.map_msg)
         arr = MarkerArray()
         for k, (clusters, rgb) in enumerate(((decision.map_clusters, (1.0, 0.5, 0.0)),
@@ -506,6 +511,7 @@ class ExplorerNode(Node):
         g = dec.goal
         self.publish_path([(px, py, self.flight_altitude) for px, py in joined(lead, dec.plan)],
                           g.yaw if self.use_lidar else None)
+        self.next_replan = self.now() + self.replan_period     # see return_step
         goal = PoseStamped()
         goal.header.frame_id = 'map'
         goal.header.stamp = self.get_clock().now().to_msg()
@@ -588,6 +594,9 @@ class ExplorerNode(Node):
             self.get_logger().warn(f'no path home: {res.reason}', throttle_duration_sec=5.0)
             return
         self.publish_path([(px, py, self.flight_altitude) for px, py in joined(lead, res) + [target]], None)
+        # Counted from the end of planning. Counted from its start, a computer that plans for longer than
+        # replan_period would replan at once, before 'reached' can count (ANSWER_TIME), and never land.
+        self.next_replan = self.now() + self.replan_period
 
     def mapped(self, msg: OccupancyGrid, info: GridInfo) -> float:
         """Share of the arena that is known on the map (walls, people and floor)."""

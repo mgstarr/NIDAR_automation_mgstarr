@@ -3,7 +3,7 @@ explorer, survivor detector, survivor tagger, RViz.
 
     ros2 launch airmouse_bringup mission.launch.py [seed:=1] [wall_texture:=plain|textured]
         [use_lidar:=true|false] [use_ground_truth:=false] [gui:=true] [rviz:=true]
-        [real_time_factor:=1.0] [detection:=true] [tagging:=true]
+        [real_time_factor:=1.0] [detection:=true] [tagging:=true] [sim:=true]
     ros2 service call /mission/start std_srvs/srv/Trigger        # then watch /mission/state
 
 The arena bounds (geofence for the explorer and the safety hook, reference grid for the survivor
@@ -30,6 +30,7 @@ ARGS = {
     'rviz': ('true', 'Start RViz.'),
     'real_time_factor': ('1.0', 'Simulation speed (1.0 = real time).'),
     'detection': ('true', 'Start the survivor detector (airmouse_detection).'),
+    'sim': ('true', 'Start Gazebo here (false: it runs on another computer, see optimization.md).'),
     'tagging': ('true', 'Tag detected survivors on the map (airmouse_tagging).'),
 }
 
@@ -59,9 +60,6 @@ def launch_setup(context, *args, **kwargs) -> list:
                      'use_lidar': a['use_lidar'] == 'true', 'arena_bounds': bounds,
                      'check_odometry': a['use_ground_truth'] != 'true'}])
     actions = [
-        include('sim.launch.py', {k: a[k] for k in ('seed', 'wall_texture', 'use_lidar',
-                                                    'use_ground_truth', 'use_sim_time', 'gui',
-                                                    'rviz', 'real_time_factor')}),
         include('localization.launch.py', {k: a[k] for k in ('use_lidar', 'use_ground_truth',
                                                              'use_sim_time')}),
         include('navigation.launch.py', {'use_sim_time': a['use_sim_time'], 'seed': a['seed'],
@@ -69,6 +67,10 @@ def launch_setup(context, *args, **kwargs) -> list:
                                          'goal_planner': 'false'}),
         explorer,
     ]
+    if a['sim'] == 'true':
+        actions.insert(0, include('sim.launch.py', {k: a[k] for k in (
+            'seed', 'wall_texture', 'use_lidar', 'use_ground_truth', 'use_sim_time', 'gui', 'rviz',
+            'real_time_factor')}))
     if a['detection'] == 'true':
         actions.append(include('detection.launch.py', {'use_sim_time': a['use_sim_time']}))
     if a['tagging'] == 'true':

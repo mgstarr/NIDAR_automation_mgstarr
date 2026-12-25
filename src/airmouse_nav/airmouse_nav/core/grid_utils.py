@@ -31,6 +31,8 @@ from typing import Sequence
 import numpy as np
 from scipy import ndimage
 
+from airmouse_nav.core import fast
+
 OCCUPIED_THRESHOLD = 50   # values >= this count as obstacles (map_server trinary uses 100)
 
 
@@ -109,7 +111,10 @@ def clearance_map(obstacles: np.ndarray, resolution: float) -> np.ndarray:
     """
     if not obstacles.any():
         return np.full(obstacles.shape, np.inf)
-    dist = ndimage.distance_transform_edt(~obstacles) * resolution
+    if fast.HAVE_NUMBA:
+        dist = np.sqrt(fast.distance2(obstacles)) * resolution
+    else:
+        dist = ndimage.distance_transform_edt(~obstacles) * resolution
     return np.where(obstacles, 0.0, dist - resolution / 2.0)
 
 
