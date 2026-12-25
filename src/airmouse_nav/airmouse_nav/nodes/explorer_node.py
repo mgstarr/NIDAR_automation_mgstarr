@@ -108,6 +108,7 @@ class ExplorerNode(Node):
             coverage_min_range=d('coverage_min_range', 0.3),
             min_cluster_size=int(d('min_cluster_size', 6)),
             min_gain=d('min_gain', 0.0),
+            room_min_width=d('room_min_width', 0.0),
             gain_weight=d('gain_weight', 1.0),
             goal_switch_margin=d('goal_switch_margin', 0.2),
             stuck_timeout=d('stuck_timeout', 10.0),

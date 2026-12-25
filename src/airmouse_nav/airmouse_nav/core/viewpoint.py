@@ -54,7 +54,7 @@ from airmouse_nav.core.coverage import ray_cells
 from airmouse_nav.core.frontier import Cluster, cluster_cells, free_mask, frontier_mask
 from airmouse_nav.core.grid_utils import (OCCUPIED_THRESHOLD, GridInfo, PlanningGrid, build_planning_grid,
                                           cell_to_world, clear_unknown_around, in_bounds,
-                                          world_to_cell)
+                                          wide_places, world_to_cell)
 
 def relaxed_margins(safety_margin: float) -> tuple[float, ...]:
     """Safety margins to try in order: full, half, none (planning falls back only if needed)."""
@@ -92,6 +92,7 @@ class ExplorerParams:
     wall_cost_range: float = 0.5
     clear_radius: float = 0.5                 # unknown within this of the drone counts as free
     coverage_min_range: float = 0.3           # m: cells nearer than this do not count as seen
+    room_min_width: float = 0.0               # m: the camera checks only places this wide; 0 = all
 
 
 @dataclass
@@ -326,10 +327,13 @@ class ExplorationPlanner:
         x, y, yaw = pose
         g = clear_unknown_around(grid, info, (x, y), p.clear_radius)
         free = free_mask(g)
-        target = (g < 0) | (free & ~seen)
+        unseen = free & ~seen
+        if p.room_min_width > 0:              # people are only in rooms (rulebook), not in corridors
+            unseen &= wide_places(g, info, p.room_min_width)
+        target = (g < 0) | unseen
         min_gain = max(p.min_gain, p.min_cluster_size * info.resolution ** 2)
         map_cl = cluster_cells(frontier_mask(g), info, p.min_cluster_size)
-        view_cl = cluster_cells(free & ~seen, info, p.min_cluster_size)
+        view_cl = cluster_cells(unseen, info, p.min_cluster_size)
 
         # A view cannot gain more than the camera's whole field of view, nor more than all the
         # target cells in the square around it (looked up in a summed-area table).

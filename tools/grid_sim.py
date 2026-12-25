@@ -98,6 +98,7 @@ class SimResult:
     survivors_seen: int = 0
     survivors: int = 0
     looks: list[float] = field(default_factory=list)    # s each survivor was well in view
+    spots: list[float] = field(default_factory=list)    # sightings to expect of a person at each spot in the rooms
     coverage: float = 0.0           # seen fraction of true free cells inside the arena
     home_error: float = math.inf
     violations: list[str] = field(default_factory=list)
@@ -127,6 +128,7 @@ class World:
         rows, cols = np.mgrid[0:self.info.rows, 0:self.info.cols]
         cx = self.info.origin_x + (cols + 0.5) * res
         cy = self.info.origin_y + (rows + 0.5) * res
+        self.walls = np.where(self.occ, 100, 0).astype(np.int8)      # the maze without the survivors
         self.survivor_id = np.full(self.occ.shape, -1, int)
         for k, s in enumerate(self.maze.survivors):
             disc = (cx - s['x']) ** 2 + (cy - s['y']) ** 2 <= SURVIVOR_RADIUS ** 2
@@ -134,6 +136,11 @@ class World:
             self.survivor_id[disc] = k
         self.truth = np.where(self.occ, 100, 0).astype(np.int8)
         self.bounds = self.maze.bounds()
+        self.spots = np.zeros(self.occ.shape, bool)       # where the generator can put a survivor
+        edge = self.maze.config.survivor_margin
+        for k in range(len(self.maze.rooms)):
+            xa, xb, ya, yb = self.maze.room_box(k)
+            self.spots |= (cx >= xa + edge) & (cx <= xb - edge) & (cy >= ya + edge) & (cy <= yb - edge)
         self.rooms = []
         for k in range(len(self.maze.rooms)):
             xa, xb, ya, yb = self.maze.room_box(k)
@@ -208,6 +215,16 @@ class World:
         ids = self.survivor_id[ray_cells(self.truth, self.info, x, y, yaw, p.camera_hfov,
                                          p.coverage_range, min_range=p.coverage_min_range)]
         return {int(i) for i in ids[ids >= 0]}
+
+
+def sightings(w: World, x: float, y: float, yaw: float, hfov: float, seconds: float,
+              into: np.ndarray) -> None:
+    """Add the sightings the detector would have, in `seconds`, of a person on each cell in view: 5
+    pictures a second x its measured hit rate (docs/handoff/tagging.md: 25-37 % from 0.7 to 1 m,
+    45-89 % from 1 to 3.4 m; the lower ends are used here, and nothing beyond 3 m)."""
+    for near, rate in ((0.7, 0.25), (1.0, 0.20)):       # 0.25 from 0.7 m on, 0.45 from 1 m on
+        cells = ray_cells(w.walls, w.info, x, y, yaw, hfov, SENSOR_RANGE, min_range=near)
+        into[cells] += 5.0 * rate * seconds
 
 
 class Smear:
@@ -296,6 +313,7 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
     drone = Drone(control or PursuitParams())
     t, home = 0.0, (0.0, 0.0)
     looks = [0.0] * len(w.maze.survivors)
+    expect = np.zeros(w.truth.shape)
     next_look = next_replan = 0.0
     known_at_plan = 0
     look_left = 4                         # look-around: four 90-degree turns
@@ -316,6 +334,7 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
         if t >= next_look:                # the map is updated twice a second in flight
             next_look = t + 0.4
             w.sense(grid, x, y, yaw, p.camera_hfov, use_lidar)
+            sightings(w, x, y, yaw, p.camera_hfov, 0.4, expect)
             for k in w.in_view(x, y, yaw, p):
                 looks[k] += 0.4
             cov.update(grid, x, y, yaw, p.camera_hfov, p.coverage_range, p.coverage_min_range)
@@ -396,6 +415,7 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
     res.time = t
     res.home_error = math.hypot(x - home[0], y - home[1])
     res.looks = looks
+    res.spots = expect[w.spots].tolist()
     res.survivors_seen = sum(s > 0 for s in looks)
     seen = cov.seen
     seeable = w.seeable(p)
@@ -451,6 +471,7 @@ def main() -> int:
                   f'time {r.time:6.0f} s  path {r.path_length:6.1f} m  rooms {r.rooms_seen}/{r.rooms} '
                   f'survivors {r.survivors_seen}/{r.survivors}  coverage {100 * r.coverage:5.1f}%  '
                   f'(raw min {100 * min(r.room_raw):.0f}%)  '
+                  f'weakly seen spots {100 * np.mean(np.array(r.spots) < 5):.0f}%  '
                   f'home {r.home_error:.2f} m  min clear {r.min_clearance:.2f} m  close {r.close_time:.0f} s  '
                   f'({r.wall_time:.0f} s wall)' + (f'  {r.violations[:2]}' if r.violations else ''),
                   flush=True)
