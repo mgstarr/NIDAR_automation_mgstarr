@@ -56,9 +56,15 @@ from airmouse_nav.core.grid_utils import (OCCUPIED_THRESHOLD, GridInfo, Planning
                                           cell_to_world, clear_unknown_around, in_bounds,
                                           world_to_cell)
 
-def relaxed_margins(safety_margin: float) -> tuple[float, ...]:
-    """Safety margins to try in order: full, half, none (planning falls back only if needed)."""
-    return (safety_margin, safety_margin / 2.0, 0.0) if safety_margin > 0 else (0.0,)
+MIN_SAFETY_MARGIN = 0.015    # m: the margin is never reduced below this (owner, 2026-12-29: 0 is too risky)
+
+
+def relaxed_margins(safety_margin: float, min_margin: float = MIN_SAFETY_MARGIN) -> tuple[float, ...]:
+    """Safety margins to try in order: full, half, then `min_margin` (planning falls back only if
+    needed). Never below `min_margin` unless the full margin itself is smaller."""
+    if safety_margin <= min_margin:
+        return (safety_margin,)
+    return tuple(dict.fromkeys((safety_margin, max(safety_margin / 2.0, min_margin), min_margin)))
 
 
 PROGRESS_STEP = 0.1       # m of travel cost that counts as progress (stuck rule)
@@ -92,6 +98,7 @@ class ExplorerParams:
     wall_cost_range: float = 0.5
     clear_radius: float = 0.5                 # unknown within this of the drone counts as free
     coverage_min_range: float = 0.3           # m: cells nearer than this do not count as seen
+    min_safety_margin: float = MIN_SAFETY_MARGIN   # m: never plan with less margin than this
 
 
 @dataclass
@@ -372,12 +379,12 @@ class ExplorationPlanner:
             return top
 
         # Safety margin: the full value first. On a SLAM map smeared walls can close a 1 m corridor at
-        # that margin. So when it leaves no big view (TIGHT_GAIN), half of it is tried, then none (the
-        # guarded radius alone). Leftovers do not count here: they once hid that a sixth of the maze
+        # that margin. So when it leaves no big view (TIGHT_GAIN), half of it is tried, then the minimum
+        # margin (1.5 cm; never none). Leftovers do not count here: they once hid that a sixth of the maze
         # was behind a tight passage. A goal keeps the margin it was chosen with until it is reached, so
         # a passage that opens and closes on the map does not send the drone back and forth.
         best, best_way, keep = None, None, False
-        for margin in relaxed_margins(p.safety_margin):
+        for margin in relaxed_margins(p.safety_margin, p.min_safety_margin):
             if self.goal is not None and margin > self.margin_used:
                 continue
             pg = build_planning_grid(g, info, p.guarded_radius, margin, p.wall_cost_range)

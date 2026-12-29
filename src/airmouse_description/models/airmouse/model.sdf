@@ -2,10 +2,11 @@
 <!--
   AirMouse quadcopter for Gazebo Harmonic.
   Values from the owner's spec tables (docs/specs/airmouse_spec_tables_2026-12-25.pdf, 25 Dec 2026):
-  3.0 kg quad X, motors 0.43 m apart diagonally, 9 inch propellers, guard radius 0.35 m,
-  D455 camera, RPLIDAR C1, TFmini-S height sensor, no ceiling sensor.
-  ASSUMED (motor not chosen yet): thrust-to-weight 2.0 (14.7 N per motor at 1320 rad/s,
-  about 12,600 RPM), yaw moment 0.016 N*m per N, motor time constants 0.03 s up / 0.05 s down.
+  3.0 kg quad X, motors 0.43 m apart diagonally, D455 camera, RPLIDAR C1, TFmini-S height sensor,
+  no ceiling sensor. Size with propellers 0.606 m x 0.518 m (owner, 2026-12-29): a box guard.
+  Motor: 2807 1300 KV with 9.5 inch propellers (owner, 2026-12-29: best of four; docs/handoff/drone-specs.md):
+  thrust-to-weight 2.0 (14.8 N per motor at 1185 rad/s, from a motor + propeller model, not a bench
+  test). ASSUMED: yaw moment 0.016 N*m per N, motor time constants 0.03 s up / 0.05 s down.
   Gains of MulticopterVelocityControl are scaled by mass and inertia inside the plugin. Sensor links are fixed to base_link; the
   launch file reads their poses from this file to publish the static TF tree.
 -->
@@ -14,12 +15,12 @@
     <link name="base_link">
       <inertial><mass>2.949</mass>
         <inertia><ixx>0.020</ixx><iyy>0.033</iyy><izz>0.040</izz></inertia></inertial>
-      <collision name="guard"><geometry><cylinder><radius>0.35</radius><length>0.18</length></cylinder></geometry></collision>
+      <collision name="guard"><geometry><box><size>0.606 0.518 0.18</size></box></geometry></collision>
       <visual name="body"><geometry><box><size>0.30 0.15 0.056</size></box></geometry>
         <material><ambient>0.1 0.3 0.8 1</ambient><diffuse>0.1 0.3 0.8 1</diffuse></material></visual>
-      <!-- The guard is drawn as a full disc, above the camera: the camera looks down, and a disc
+      <!-- The guard is drawn as a thin plate, above the camera: the camera looks down, and a plate
            below or level with it hides the floor (at z = 0 it covered 40% of every picture). -->
-      <visual name="guard_v"><pose>0 0 0.06 0 0 0</pose><geometry><cylinder><radius>0.35</radius><length>0.01</length></cylinder></geometry>
+      <visual name="guard_v"><pose>0 0 0.06 0 0 0</pose><geometry><box><size>0.606 0.518 0.01</size></box></geometry>
         <material><ambient>0.3 0.3 0.3 1</ambient><diffuse>0.3 0.3 0.3 1</diffuse></material>
         <transparency>0.6</transparency></visual>
     </link>
@@ -28,7 +29,7 @@
       <pose>0.171 -0.1305 0.03 0 0 0</pose>
       <inertial><mass>0.012</mass>
         <inertia><ixx>1e-06</ixx><iyy>5.2e-05</iyy><izz>5.2e-05</izz></inertia></inertial>
-      <visual name="v"><geometry><cylinder><radius>0.114</radius><length>0.005</length></cylinder></geometry>
+      <visual name="v"><geometry><cylinder><radius>0.1207</radius><length>0.005</length></cylinder></geometry>
         <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material></visual>
     </link>
     <joint name="rotor_0_joint" type="revolute">
@@ -39,7 +40,7 @@
       <pose>-0.171 0.1305 0.03 0 0 0</pose>
       <inertial><mass>0.012</mass>
         <inertia><ixx>1e-06</ixx><iyy>5.2e-05</iyy><izz>5.2e-05</izz></inertia></inertial>
-      <visual name="v"><geometry><cylinder><radius>0.114</radius><length>0.005</length></cylinder></geometry>
+      <visual name="v"><geometry><cylinder><radius>0.1207</radius><length>0.005</length></cylinder></geometry>
         <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material></visual>
     </link>
     <joint name="rotor_1_joint" type="revolute">
@@ -50,7 +51,7 @@
       <pose>0.171 0.1305 0.03 0 0 0</pose>
       <inertial><mass>0.012</mass>
         <inertia><ixx>1e-06</ixx><iyy>5.2e-05</iyy><izz>5.2e-05</izz></inertia></inertial>
-      <visual name="v"><geometry><cylinder><radius>0.114</radius><length>0.005</length></cylinder></geometry>
+      <visual name="v"><geometry><cylinder><radius>0.1207</radius><length>0.005</length></cylinder></geometry>
         <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material></visual>
     </link>
     <joint name="rotor_2_joint" type="revolute">
@@ -61,7 +62,7 @@
       <pose>-0.171 -0.1305 0.03 0 0 0</pose>
       <inertial><mass>0.012</mass>
         <inertia><ixx>1e-06</ixx><iyy>5.2e-05</iyy><izz>5.2e-05</izz></inertia></inertial>
-      <visual name="v"><geometry><cylinder><radius>0.114</radius><length>0.005</length></cylinder></geometry>
+      <visual name="v"><geometry><cylinder><radius>0.1207</radius><length>0.005</length></cylinder></geometry>
         <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material></visual>
     </link>
     <joint name="rotor_3_joint" type="revolute">
@@ -159,7 +160,7 @@
       <jointName>rotor_0_joint</jointName><linkName>rotor_0</linkName>
       <turningDirection>ccw</turningDirection>
       <timeConstantUp>0.03</timeConstantUp><timeConstantDown>0.05</timeConstantDown>
-      <maxRotVelocity>1320.0</maxRotVelocity><motorConstant>8.44e-06</motorConstant>
+      <maxRotVelocity>1185.3</maxRotVelocity><motorConstant>1.052e-05</motorConstant>
       <momentConstant>0.016</momentConstant>
       <commandSubTopic>gazebo/command/motor_speed</commandSubTopic>
       <actuator_number>0</actuator_number>
@@ -174,7 +175,7 @@
       <jointName>rotor_1_joint</jointName><linkName>rotor_1</linkName>
       <turningDirection>ccw</turningDirection>
       <timeConstantUp>0.03</timeConstantUp><timeConstantDown>0.05</timeConstantDown>
-      <maxRotVelocity>1320.0</maxRotVelocity><motorConstant>8.44e-06</motorConstant>
+      <maxRotVelocity>1185.3</maxRotVelocity><motorConstant>1.052e-05</motorConstant>
       <momentConstant>0.016</momentConstant>
       <commandSubTopic>gazebo/command/motor_speed</commandSubTopic>
       <actuator_number>1</actuator_number>
@@ -189,7 +190,7 @@
       <jointName>rotor_2_joint</jointName><linkName>rotor_2</linkName>
       <turningDirection>cw</turningDirection>
       <timeConstantUp>0.03</timeConstantUp><timeConstantDown>0.05</timeConstantDown>
-      <maxRotVelocity>1320.0</maxRotVelocity><motorConstant>8.44e-06</motorConstant>
+      <maxRotVelocity>1185.3</maxRotVelocity><motorConstant>1.052e-05</motorConstant>
       <momentConstant>0.016</momentConstant>
       <commandSubTopic>gazebo/command/motor_speed</commandSubTopic>
       <actuator_number>2</actuator_number>
@@ -204,7 +205,7 @@
       <jointName>rotor_3_joint</jointName><linkName>rotor_3</linkName>
       <turningDirection>cw</turningDirection>
       <timeConstantUp>0.03</timeConstantUp><timeConstantDown>0.05</timeConstantDown>
-      <maxRotVelocity>1320.0</maxRotVelocity><motorConstant>8.44e-06</motorConstant>
+      <maxRotVelocity>1185.3</maxRotVelocity><motorConstant>1.052e-05</motorConstant>
       <momentConstant>0.016</momentConstant>
       <commandSubTopic>gazebo/command/motor_speed</commandSubTopic>
       <actuator_number>3</actuator_number>
@@ -226,13 +227,13 @@
       <angularRateGain>0.2156 0.2297 0.0691</angularRateGain>
       <maximumLinearAcceleration>2 2 2</maximumLinearAcceleration>
       <rotorConfiguration>
-        <rotor><jointName>rotor_0_joint</jointName><forceConstant>8.44e-06</forceConstant>
+        <rotor><jointName>rotor_0_joint</jointName><forceConstant>1.052e-05</forceConstant>
           <momentConstant>0.016</momentConstant><direction>1</direction></rotor>
-        <rotor><jointName>rotor_1_joint</jointName><forceConstant>8.44e-06</forceConstant>
+        <rotor><jointName>rotor_1_joint</jointName><forceConstant>1.052e-05</forceConstant>
           <momentConstant>0.016</momentConstant><direction>1</direction></rotor>
-        <rotor><jointName>rotor_2_joint</jointName><forceConstant>8.44e-06</forceConstant>
+        <rotor><jointName>rotor_2_joint</jointName><forceConstant>1.052e-05</forceConstant>
           <momentConstant>0.016</momentConstant><direction>-1</direction></rotor>
-        <rotor><jointName>rotor_3_joint</jointName><forceConstant>8.44e-06</forceConstant>
+        <rotor><jointName>rotor_3_joint</jointName><forceConstant>1.052e-05</forceConstant>
           <momentConstant>0.016</momentConstant><direction>-1</direction></rotor>
       </rotorConfiguration>
     </plugin>

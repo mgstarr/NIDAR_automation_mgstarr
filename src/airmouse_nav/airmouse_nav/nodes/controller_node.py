@@ -21,7 +21,7 @@ from nav_msgs.msg import Path
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.time import Time
-from std_msgs.msg import String
+from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from airmouse_nav.core.pure_pursuit import (Pose, PurePursuit, PursuitParams, is_stale,
@@ -78,6 +78,8 @@ class ControllerNode(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.create_subscription(Path, '/nav/path', self.on_path, 10)
+        # [speed cap m/s, 1 = no turning] from the explorer: slow and straight in tight spots.
+        self.create_subscription(Float32MultiArray, '/nav/limits', self.on_limits, 10)
         self.cmd_pub = self.create_publisher(TwistStamped, '/nav/cmd_vel_raw', 10)
         self.state_pub = self.create_publisher(String, '/nav/controller_state', 10)
         self.dt = 1.0 / rate
@@ -97,6 +99,12 @@ class ControllerNode(Node):
             return
         pts = [(p.pose.position.x, p.pose.position.y, p.pose.position.z) for p in msg.poses]
         self.pp.set_path(pts, path_goal_yaw(msg))
+
+    def on_limits(self, msg: Float32MultiArray) -> None:
+        """Speed cap and turn lock (explorer: tight spots)."""
+        if len(msg.data) >= 2:
+            self.pp.speed_cap = float(msg.data[0]) if msg.data[0] > 0 else math.inf
+            self.pp.yaw_locked = msg.data[1] > 0.5
 
     def step(self) -> None:
         """One control cycle."""

@@ -25,6 +25,19 @@ explorer_node:
     battery_capacity_wh: 216.0       # Wh, 4S3P Li-ion 15,000 mAh (spec tables 2026-12-25)
     battery_land_fraction: 0.20      # home and landed before the battery is down to 20% (spec tables)
     large_map_change: 0.02           # replan early when known cells change by > 2%
+    # Owner, 2026-12-29 (docs/handoff/flight-rules.md). Every rule can be switched off.
+    tight_speed: 0.3                 # m/s where the path ahead is narrower than guarded_radius +
+                                     # safety_margin (0 = no slow-down)
+    emergency_speed: 0.15            # m/s on the emergency way home (every passage looks closed)
+    no_path_land_after: 20.0         # s without any way home at all -> land where it is (no hovering)
+    clean_map: true                  # remove one-pixel noise from the map before planning (mapclean.py)
+    large_unknown_area: 1.0          # m2; do not finish while an unknown area this big is left in the
+    large_unknown_width: 0.6         #   arena (and at least this wide somewhere): fly there and look
+    unknown_tries: 2                 #   (0 = finish as before)
+    confirm_tries: 2                 # go back this often to a survivor with too few sightings (0 = off)
+    confirm_hold: 6.0                # s facing it, waiting for the missing sightings
+    confirm_quiet: 3.0               # s without a new sighting before going back (it is out of view)
+    special_travel_timeout: 40.0     # s to get there, else that trip is given up
     # [xmin, xmax, ymin, ymax]; in simulation the launch files override it from the maze.
     arena_bounds: [-0.6, 13.8, -7.2, 7.2]
 # Geofence for the safety hook (read since Phase 4).

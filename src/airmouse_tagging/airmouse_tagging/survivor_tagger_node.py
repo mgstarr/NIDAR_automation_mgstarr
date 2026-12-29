@@ -14,7 +14,9 @@ Subscribes: /detection/survivors (vision_msgs/Detection2DArray, stamp = picture 
 Publishes:  /survivor_tagging/tags (survivor_tagging_msgs/SurvivorTagArray, latched),
             /survivor_tagging/markers (MarkerArray for RViz, sent again every second),
             /survivor_tagging/telemetry (TelemetryPacket: 25-byte records for a slow radio link),
-            /survivor_tagging/diagnostics (std_msgs/String, JSON, 1 Hz).
+            /survivor_tagging/diagnostics (std_msgs/String, JSON, 1 Hz),
+            /survivor_tagging/candidates (std_msgs/String, JSON, 1 Hz: survivors seen fewer than
+            min_sightings times, with map position; the explorer goes back to confirm them).
 Services:   /survivor_tagging/set_grid_registration (official grid; it is then no longer moved),
             /survivor_tagging/commit_final_tags (final list).
 Files:      <result_dir>/<date_time>/survivor_map.png and survivors.json when the mission is over.
@@ -107,10 +109,12 @@ class SurvivorTaggerNode(Node):
         self.marker_pub = self.create_publisher(MarkerArray, '/survivor_tagging/markers', 10)
         self.telemetry_pub = self.create_publisher(TelemetryPacket, '/survivor_tagging/telemetry', 10)
         self.diag_pub = self.create_publisher(String, '/survivor_tagging/diagnostics', 10)
+        self.cand_pub = self.create_publisher(String, '/survivor_tagging/candidates', 10)
         self.create_service(SetGridRegistration, '/survivor_tagging/set_grid_registration', self.srv_grid)
         self.create_service(CommitFinalTags, '/survivor_tagging/commit_final_tags', self.srv_commit)
         self.create_timer(0.2, self.tick)
         self.create_timer(1.0, self.draw)
+        self.create_timer(1.0, self.publish_candidates)
         self.create_timer(ALIGN_PERIOD, self.align_grid)
 
     # ------------------------------------------------------------------ inputs
@@ -232,6 +236,19 @@ class SurvivorTaggerNode(Node):
         if self.runtime is not None:
             forget_glimpses(self.runtime, self.get_clock().now().nanoseconds)
             self.runtime.tick()
+
+    def publish_candidates(self) -> None:
+        """1 Hz: survivors seen, but fewer than min_sightings times, for the explorer to confirm."""
+        if self.runtime is None:
+            return
+        out = []
+        for pt in self.runtime.pipeline.published():
+            if pt.removed or pt.survivor_id in self.names or pt.tag.p_map_m is None:
+                continue
+            x, y = float(pt.tag.p_map_m[0]), float(pt.tag.p_map_m[1])
+            out.append({'id': int(pt.survivor_id), 'x': round(x, 3), 'y': round(y, 3),
+                        'sightings': int(pt.tag.observation_count)})
+        self.cand_pub.publish(String(data=json.dumps({'needed': self.p['min_sightings'], 'candidates': out})))
 
     def publish(self, key: str, payload) -> None:
         """Called by the library with a new result."""

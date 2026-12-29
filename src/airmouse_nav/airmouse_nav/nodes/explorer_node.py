@@ -31,6 +31,7 @@ localization_lost_timeout the mission ABORTs (hover, then land in place).
 
 from __future__ import annotations
 
+import json
 import math
 import time  # noqa: F401  (perf_counter)
 
@@ -42,21 +43,24 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from std_msgs.msg import String
+from std_msgs.msg import Float32MultiArray, String
 from std_srvs.srv import Trigger as TriggerSrv
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
 from airmouse_nav.core.astar import plan
 from airmouse_nav.core.battery import battery_time_left
+from airmouse_nav.core.confirm import confirm_view
 from airmouse_nav.core.coverage import Coverage
-from airmouse_nav.core.grid_utils import (GridInfo, build_planning_grid, cell_to_world,
-                                          clear_unknown_around, grid_from_occupancy,
-                                          world_to_cell)
+from airmouse_nav.core.grid_utils import (OCCUPIED_THRESHOLD, GridInfo, build_planning_grid,
+                                          cell_to_world, clear_unknown_around, clearance_map,
+                                          grid_from_occupancy, world_to_cell)
+from airmouse_nav.core.mapclean import clean_noise
 from airmouse_nav.core.mission import (Mission, State, Trigger, localization_status,
                                        should_return)
 from airmouse_nav.core.viewpoint import (BRAKE_TIME, ExplorationPlanner, ExplorerParams,
                                          dijkstra_costs, joined, relaxed_margins, way_ahead)
+from airmouse_nav.core.unknown import approach_point, area_id, large_unknown_areas
 
 NODE_NAME = 'explorer_node'
 TICK = 0.1                 # s
@@ -65,6 +69,10 @@ ABORT_HOLD = 2.0           # s of hover before landing in place
 TURN_TIMEOUT = 8.0         # s: give up a turn-on-arrival that does not finish
 HOME_SNAP_RADIUS = 0.6     # m: land this close to home if the home cell itself is blocked
 ANSWER_TIME = 0.3          # s after a new path or state in which 'reached' may belong to the one before
+AHEAD = 1.2                # m of path ahead checked for tight spots
+TURN_AHEAD = 0.8           # m of path ahead checked before turning is allowed
+TURN_BUFFER = 0.04         # m: the drone keeps turning a little after the stop (Gazebo: yaw lag 0.77 s)
+LOOK_HOLD = 2.0            # s of hover when looking into an unknown area
 
 
 def yaw_of(q) -> float:
@@ -113,8 +121,36 @@ class ExplorerNode(Node):
             stuck_timeout=d('stuck_timeout', 10.0),
             guarded_radius=d('guarded_radius', 0.30),
             safety_margin=d('safety_margin', 0.10),
+            min_safety_margin=d('min_safety_margin', 0.015),
             wall_cost_weight=d('wall_cost_weight', 2.0),
             wall_cost_range=d('wall_cost_range', 0.5))
+
+        # Owner, 2026-12-29: rectangular drone, slow and straight in tight spots, emergency way home,
+        # no finish while a large part of the arena is unknown, confirm half-seen survivors.
+        length, width = d('drone_length', 0.606), d('drone_width', 0.518)
+        self.turn_clearance = math.hypot(length / 2, width / 2) + self.p.min_safety_margin
+        self.tight_speed = d('tight_speed', 0.3)
+        self.emergency_speed = d('emergency_speed', 0.15)
+        self.emergency_radii = [r for r in (self.p.guarded_radius, width / 2, 0.20, 0.10)
+                                if r <= self.p.guarded_radius]
+        self.no_path_land_after = d('no_path_land_after', 20.0)
+        self.clean_map = d('clean_map', True)
+        self.unknown_area = d('large_unknown_area', 1.0)
+        self.unknown_width = d('large_unknown_width', 0.6)
+        self.unknown_tries = int(d('unknown_tries', 2))
+        self.confirm_tries = int(d('confirm_tries', 2))
+        self.confirm_hold = d('confirm_hold', 6.0)
+        self.confirm_quiet = d('confirm_quiet', 3.0)
+        self.special_timeout = d('special_travel_timeout', 40.0)
+        self.emergency = False                     # flying the emergency way home
+        self.no_path_since: float | None = None
+        self.special: dict | None = None           # current side trip: confirm a survivor / look at an unknown area
+        self.tried: dict = {}                      # ('confirm', id) or ('unknown', area id) -> tries
+        self.candidates: dict[int, dict] = {}      # half-seen survivors from the tagger
+        self.cand_needed = 5
+        self.cand_time = -math.inf
+        self.grid_cache = (None, None, None)       # (map message, cleaned planning grid, clearance)
+        self.limits_sent = (None, None, -math.inf)
 
         self.mission = Mission()
         self.explorer = ExplorationPlanner(self.p)
@@ -151,6 +187,8 @@ class ExplorerNode(Node):
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(OccupancyGrid, '/map', self.on_map, qos_map)
         self.create_subscription(String, '/nav/controller_state', self.on_controller, 10)
+        self.create_subscription(String, '/survivor_tagging/candidates', self.on_candidates, 10)
+        self.limits_pub = self.create_publisher(Float32MultiArray, '/nav/limits', 10)
         if self.check_odometry:
             # Sensor odometry: LiDAR scan matching and/or camera visual odometry. Position
             # counts as alive while EITHER source delivers valid updates.
@@ -189,6 +227,67 @@ class ExplorerNode(Node):
         else:
             self.coverage.match(info)
         self.map_known = int(np.count_nonzero(np.asarray(msg.data, dtype=np.int8) >= 0))
+
+    def on_candidates(self, msg: String) -> None:
+        """Half-seen survivors from the tagger; remember when each one last got a new sighting."""
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        self.cand_needed, now, seen = int(data.get('needed', 5)), self.now(), {}
+        for c in data.get('candidates', []):
+            old = self.candidates.get(c['id'])
+            grew = old is None or c['sightings'] > old['sightings']
+            seen[c['id']] = {**c, 'changed': now if grew else old['changed']}
+        self.candidates, self.cand_time = seen, now
+
+    def planning_map(self):
+        """(cleaned grid with the outside of the arena blocked, GridInfo, clearance to occupied cells);
+        computed once per map."""
+        m = self.map_msg
+        if self.grid_cache[0] is not m:
+            info = self.grid_info(m)
+            grid = grid_from_occupancy(m.data, m.info.width, m.info.height)
+            if self.clean_map:
+                grid = clean_noise(grid)
+            grid = self.outside_blocked(grid, info)
+            self.grid_cache = (m, grid, clearance_map(grid >= OCCUPIED_THRESHOLD, info.resolution))
+        return self.grid_cache[1], self.grid_info(m), self.grid_cache[2]
+
+    def update_limits(self, x: float, y: float) -> None:
+        """Slow down where the path ahead is tight; no turning where a corner could touch a wall."""
+        speed, lock = 0.0, False                   # 0 = no cap
+        if self.map_msg is not None and self.mission.state in (State.EXPLORE, State.RETURN_HOME):
+            _, info, clr = self.planning_map()
+
+            def at(px, py):
+                r, c = world_to_cell(info, px, py)
+                return clr[r, c] if 0 <= r < info.rows and 0 <= c < info.cols else 0.0
+            here = at(x, y)
+            ahead, near, left, last = here, here, AHEAD, (x, y)
+            if self.path_points:
+                k = min(range(len(self.path_points)),
+                        key=lambda i: math.dist(self.path_points[i][:2], (x, y)))
+                for px, py, _ in self.path_points[k:]:
+                    left -= math.dist(last, (px, py))
+                    last = (px, py)
+                    if left < 0:
+                        break
+                    ahead = min(ahead, at(px, py))
+                    if AHEAD - left <= TURN_AHEAD:
+                        near = min(near, at(px, py))
+            if ahead < self.p.guarded_radius + self.p.safety_margin:
+                speed = self.tight_speed
+            if self.emergency:
+                speed = self.emergency_speed
+            lock = near < self.turn_clearance + TURN_BUFFER
+        sent = self.limits_sent
+        if (speed, lock) != sent[:2] or self.now() - sent[2] > 1.0:
+            self.limits_pub.publish(Float32MultiArray(data=[float(speed), 1.0 if lock else 0.0]))
+            if (speed, lock) != sent[:2] and speed:
+                self.get_logger().info(f'tight spot: {speed:.2f} m/s' + (', no turning' if lock else ''),
+                                       throttle_duration_sec=5.0)
+            self.limits_sent = (speed, lock, self.now())
 
     def on_controller(self, msg: String) -> None:
         """Track the controller's state (following / reached / ...)."""
@@ -309,6 +408,8 @@ class ExplorerNode(Node):
                 self.path_points = []
             self.next_replan = 0.0
             self.turning_to = None
+            self.special = None
+            self.emergency = False
             if new == State.ABORT:
                 self.publish_path([])          # empty path: the controller holds position
             self.publish_state()
@@ -419,6 +520,7 @@ class ExplorerNode(Node):
                                      self.p.coverage_min_range)
 
         reached = self.arrived()
+        self.update_limits(x, y)
         if st == State.TAKEOFF:
             if not self.path_points:
                 self.publish_path([(x, y, z), (x, y, self.flight_altitude)], yaw)
@@ -460,6 +562,9 @@ class ExplorerNode(Node):
                 self.explorer.goal_reached()
                 self.next_replan = 0.0
             return
+        if self.special is not None:
+            self.special_step(x, y, yaw, reached)
+            return
         if reached and self.path_points:
             if not self.use_lidar and self.explorer.goal is not None:
                 self.turning_to = self.explorer.goal.yaw
@@ -474,15 +579,17 @@ class ExplorerNode(Node):
         self.next_replan = self.now() + self.replan_period
         self.map_known_at_plan = self.map_known
         m = self.map_msg
-        grid = grid_from_occupancy(m.data, m.info.width, m.info.height)
-        info = self.grid_info(m)
-        grid = self.outside_blocked(grid, info)
+        grid, info, _ = self.planning_map()
+        if self.start_confirm(grid, info, x, y):
+            return
         t0 = time.perf_counter()
         lead = self.lead(x, y, grid, info)
         dec = self.explorer.replan(grid, info, (*lead[-1], yaw), self.now(), self.coverage.seen)
         dt = time.perf_counter() - t0
         self.plan_time = max(dt, 0.9 * self.plan_time)
         self.publish_frontiers(dec)
+        if dec.done and self.start_unknown(grid, info, x, y):
+            return
         if dec.done:
             self.get_logger().info(f'exploration complete: {self.mapped(m, info):.0%} of the arena is on '
                                    f'the map ({dec.reason})')
@@ -517,6 +624,94 @@ class ExplorerNode(Node):
             f'path {dec.plan.length:.1f} m, replan {1e3 * dt:.0f} ms',
             throttle_duration_sec=5.0)
 
+    # ------------------------------------------------------------------ side trips
+    def side_trip(self, grid, info, x, y, pick):
+        """Plan to the spot `pick(pg, costs)` returns (x, y, yaw), at the full margin first, never below
+        the minimum margin. Returns (spot, path) or None."""
+        g = clear_unknown_around(grid, info, (x, y), self.p.clear_radius)
+        for margin in relaxed_margins(self.p.safety_margin, self.p.min_safety_margin):
+            pg = build_planning_grid(g, info, self.p.guarded_radius, margin, self.p.wall_cost_range)
+            costs = dijkstra_costs(pg, (x, y), self.p.wall_cost_weight)
+            spot = pick(pg, costs)
+            if spot is None:
+                continue
+            res = plan(pg, (x, y), spot[:2], wall_cost_weight=self.p.wall_cost_weight)
+            if res.success:
+                return spot, res
+        return None
+
+    def go_special(self, kind: str, key, spot, res, x, y, why: str) -> None:
+        """Start a side trip."""
+        self.tried[(kind, key)] = self.tried.get((kind, key), 0) + 1
+        self.special = {'kind': kind, 'key': key, 'since': self.now(), 'hold': None, 'spot': spot}
+        self.explorer.goal = None
+        self.publish_path([(x, y, self.flight_altitude)] + [(px, py, self.flight_altitude)
+                                                            for px, py in res.path[1:]], spot[2])
+        self.get_logger().info(f'{why}: flying to ({spot[0]:.2f}, {spot[1]:.2f}), {res.length:.1f} m')
+
+    def start_confirm(self, grid, info, x, y) -> bool:
+        """Go back to a survivor that was seen, but too few times, once the drone has stopped seeing it."""
+        if self.confirm_tries <= 0 or self.now() - self.cand_time > 3.0:
+            return False
+        waiting = [c for c in self.candidates.values()
+                   if c['sightings'] < self.cand_needed and self.now() - c['changed'] > self.confirm_quiet
+                   and self.tried.get(('confirm', c['id']), 0) < self.confirm_tries]
+        for c in sorted(waiting, key=lambda c: math.dist((c['x'], c['y']), (x, y))):
+            trip = self.side_trip(grid, info, x, y,
+                                  lambda pg, costs: confirm_view(grid, info, costs, pg.blocked, (c['x'], c['y'])))
+            if trip is None:
+                self.tried[('confirm', c['id'])] = self.confirm_tries      # no view of it: give up
+                continue
+            self.go_special('confirm', c['id'], *trip, x, y,
+                            f"survivor half seen ({c['sightings']} of {self.cand_needed} sightings) at "
+                            f"({c['x']:.2f}, {c['y']:.2f})")
+            return True
+        return False
+
+    def start_unknown(self, grid, info, x, y) -> bool:
+        """Before finishing: look into the largest unknown area that is still left (if any)."""
+        for area in large_unknown_areas(grid, info, self.bounds, self.unknown_area, self.unknown_width):
+            key = area_id(area, info)
+            if self.tried.get(('unknown', key), 0) >= self.unknown_tries:
+                continue
+            trip = self.side_trip(grid, info, x, y,
+                                  lambda pg, costs: approach_point(area, costs, pg.blocked, info))
+            if trip is None:
+                self.tried[('unknown', key)] = self.unknown_tries
+                continue
+            self.go_special('unknown', key, *trip, x, y,
+                            f'not finished: {area.area:.1f} m2 of the arena still unknown near '
+                            f'({area.centre[0]:.1f}, {area.centre[1]:.1f})')
+            return True
+        return False
+
+    def special_step(self, x, y, yaw, reached) -> None:
+        """Fly the side trip; then hold (confirm: until tagged or confirm_hold; unknown: LOOK_HOLD)."""
+        sp, now = self.special, self.now()
+        done = False
+        if sp['hold'] is None:
+            if reached:
+                sp['hold'] = now
+            elif now - sp['since'] > self.special_timeout:
+                self.get_logger().warn(f"{sp['kind']} trip: not there after {self.special_timeout:.0f} s, given up")
+                done = True
+        else:
+            if sp['kind'] == 'confirm':
+                c = self.candidates.get(sp['key'])
+                if c is None or c['sightings'] >= self.cand_needed:
+                    self.get_logger().info('half-seen survivor: ' + ('tagged' if c is None else 'enough sightings'))
+                    done = True
+                elif now - sp['hold'] > self.confirm_hold:
+                    self.get_logger().info(f"half-seen survivor: still {c['sightings']} sightings after "
+                                           f'{self.confirm_hold:.0f} s, moving on')
+                    done = True
+            elif now - sp['hold'] > LOOK_HOLD:
+                done = True
+        if done:
+            self.special = None
+            self.explorer.no_view_since = None
+            self.next_replan = 0.0
+
     def lead(self, x: float, y: float, grid, info) -> list[tuple[float, float]]:
         """What the drone still flies of its current path before it can turn; a new one starts there."""
         return way_ahead(self.path_points, (x, y), self.speed * (BRAKE_TIME + self.plan_time), grid, info,
@@ -528,7 +723,7 @@ class ExplorerNode(Node):
         stale = self.home_costs is None or self.home_costs.shape != grid.shape
         if stale or self.now() - self.home_costs_t > 10.0 or not np.isfinite(self.home_costs[r, c]):
             g = clear_unknown_around(grid, info, self.home, self.p.clear_radius)
-            for margin in relaxed_margins(self.p.safety_margin):     # tight passages, if need be
+            for margin in relaxed_margins(self.p.safety_margin, self.p.min_safety_margin):
                 pg = build_planning_grid(g, info, self.p.guarded_radius, margin, self.p.wall_cost_range)
                 self.home_costs = dijkstra_costs(pg, self.home, self.p.wall_cost_weight)
                 if np.isfinite(self.home_costs[r, c]):
@@ -557,18 +752,20 @@ class ExplorerNode(Node):
         if self.now() < self.next_replan or self.map_msg is None:
             return
         self.next_replan = self.now() + self.replan_period
-        m = self.map_msg
-        info = self.grid_info(m)
-        grid = self.outside_blocked(grid_from_occupancy(m.data, m.info.width, m.info.height), info)
+        grid, info, _ = self.planning_map()
         lead = self.lead(x, y, grid, info)
         grid = clear_unknown_around(grid, info, (x, y), self.p.clear_radius)
         grid = clear_unknown_around(grid, info, self.home, self.p.clear_radius)
         r, c = world_to_cell(info, *self.home)
         # Full safety margin first; half, then none, only if there is no way home otherwise
         # (smeared walls on a SLAM map can close a 1 m corridor at the full margin).
-        for margin in relaxed_margins(self.p.safety_margin):
-            pg = build_planning_grid(grid, info, self.p.guarded_radius, margin,
-                                     self.p.wall_cost_range)
+        tries = [(self.p.guarded_radius, m) for m in relaxed_margins(self.p.safety_margin,
+                                                                      self.p.min_safety_margin)]
+        # Every passage closed: the shortest way home anyway (owner, 2026-12-29), slowly; the walls on
+        # the map are usually drawn thicker than they are. Smaller and smaller drone sizes, no margin.
+        tries += [(radius, 0.0) for radius in self.emergency_radii]
+        for k, (radius, margin) in enumerate(tries):
+            pg = build_planning_grid(grid, info, radius, margin, self.p.wall_cost_range)
             target = self.home
             if not (0 <= r < info.rows and 0 <= c < info.cols) or pg.blocked[r, c]:
                 free = np.argwhere(~pg.blocked)
@@ -581,12 +778,23 @@ class ExplorerNode(Node):
             if res.success:
                 break
         self.home_target = target
-        if res.success and margin < self.p.safety_margin:
+        emergency = res.success and radius < self.p.guarded_radius or (res.success and margin == 0.0)
+        if emergency and not self.emergency:
+            self.get_logger().warn(f'EMERGENCY way home: every passage looks closed; shortest way for a '
+                                   f'{2 * radius:.2f} m drone, no margin, {self.emergency_speed} m/s')
+        self.emergency = emergency
+        if res.success and not emergency and margin < self.p.safety_margin:
             self.get_logger().warn(f'way home found only with the safety margin reduced to '
                                    f'{margin:.2f} m', throttle_duration_sec=10.0)
         if not res.success:
-            self.get_logger().warn(f'no path home: {res.reason}', throttle_duration_sec=5.0)
+            # Not even a way through the map's free cells: do not hover until the battery is empty.
+            self.no_path_since = self.no_path_since or self.now()
+            self.get_logger().warn(f'no path home at all: {res.reason}', throttle_duration_sec=5.0)
+            if self.now() - self.no_path_since > self.no_path_land_after:
+                self.get_logger().error(f'no way home for {self.no_path_land_after:.0f} s: landing here')
+                self.change(Trigger.ABORT)
             return
+        self.no_path_since = None
         self.publish_path([(px, py, self.flight_altitude) for px, py in joined(lead, res) + [target]], None)
 
     def mapped(self, msg: OccupancyGrid, info: GridInfo) -> float:

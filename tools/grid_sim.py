@@ -369,7 +369,7 @@ def run(seed: int, use_lidar: bool = True, params: ExplorerParams | None = None,
                 next_replan = t + 1.0
                 lead = drone.lead(g, info, p.guarded_radius)
                 gg = clear_unknown_around(g, info, home, p.clear_radius)
-                for margin in relaxed_margins(p.safety_margin):      # as explorer_node does
+                for margin in relaxed_margins(p.safety_margin, p.min_safety_margin):   # as explorer_node does
                     back = plan(around((x, y), gg, margin), lead[-1], home,
                                 wall_cost_weight=p.wall_cost_weight)
                     if back.success:

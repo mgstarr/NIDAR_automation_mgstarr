@@ -137,6 +137,8 @@ class PurePursuit:
 
     def __init__(self, params: PursuitParams) -> None:
         self.p = params
+        self.speed_cap = math.inf      # m/s, set from outside (slow in tight spots)
+        self.yaw_locked = False        # True: no turning (a corner of the drone could touch a wall)
         self.points: list[tuple[float, float, float]] = []
         self.cum: list[float] = []          # 2D arc length at each point
         self.goal_yaw: float | None = None
@@ -332,7 +334,7 @@ class PurePursuit:
         z_err_goal = goal[2] - pose.z
 
         # Goal check.
-        yaw_ok = (self.goal_yaw is None
+        yaw_ok = (self.goal_yaw is None or self.yaw_locked
                   or abs(wrap_angle(self.goal_yaw - pose.yaw)) <= p.goal_tolerance_yaw)
         near_end = total - self.progress <= p.goal_tolerance_xy + 1e-9
         if (near_end and d_goal_xy <= p.goal_tolerance_xy
@@ -364,7 +366,7 @@ class PurePursuit:
             hx, hy, _ = self.point_at(self.progress)
             want = self._hold_xy(pose, hx, hy)
         else:
-            v = min(p.max_speed, self._corner_speed_limit(self.progress),
+            v = min(p.max_speed, self.speed_cap, self._corner_speed_limit(self.progress),
                     math.sqrt(2.0 * BRAKE_FRACTION * p.max_accel * d_goal_xy))
             v = max(v, MIN_SPEED) if d_goal_xy > p.goal_tolerance_xy / 2 else min(v, d_goal_xy)
             want = self._brake_before_turn((v * dx / dist, v * dy / dist))
@@ -382,6 +384,10 @@ class PurePursuit:
         # P-control, but never faster than what can still be braked to zero at max_yaw_accel.
         want_rate = math.copysign(min(p.yaw_gain * abs(err), p.max_yaw_rate,
                                       math.sqrt(2.0 * p.max_yaw_accel * abs(err))), err)
+        if self.yaw_locked:              # stop turning at once (a corner could touch a wall)
+            self.yaw_rate = 0.0
+            return Command(vx=vx, vy=vy, vz=vz, yaw_rate=0.0, reached=False, cross_track=cross,
+                           active=True)
         yaw_rate = self._slew_yaw(want_rate, dt)
 
         return Command(vx=vx, vy=vy, vz=vz, yaw_rate=yaw_rate, reached=False, cross_track=cross,
